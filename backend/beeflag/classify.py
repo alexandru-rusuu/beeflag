@@ -13,7 +13,19 @@ RECON_COMMANDS = {
 }
 DOWNLOAD_COMMANDS = {"wget", "curl", "tftp", "ftpget", "scp", "lwp-download", "fetch"}
 
+# Probes that only make sense for telling a honeypot from a real box: counting files, /proc
+# entries or log lines, looking for Cowrie/Kippo, or writing a marker to read it back later.
+HONEYPOT_CHECK = re.compile(
+    r"cowrie|kippo|honeypot|dionaea|sshesame|heralding|"
+    r"find\s+/\s.*\|\s*wc\b|ls\s+/proc\b.*\|\s*(grep.*\|\s*)?wc\b|"
+    r"/proc/net/(tcp|dev)\b.*(\|\s*wc\b|awk)|(wc\s+-l|awk\s.*)\s/proc/net/|"
+    r"(auth\.log|/var/log/secure|/var/log/messages|bash_history|ash_history)\b.*\|\s*wc\b|"
+    r"for\s+\w+\s+in\s+/tmp\s+/var/tmp\s+/dev/shm",
+    re.I,
+)
+
 _COMMAND_RULES: list[tuple[str, re.Pattern[str]]] = [
+    ("honeypot-check", HONEYPOT_CHECK),
     ("recon", re.compile(r"/proc/(cpuinfo|meminfo|version|uptime)|/etc/(issue|os-release)", re.I)),
     ("persistence", re.compile(
         r"authorized_keys|crontab|/etc/rc\.local|systemctl\s+enable|/etc/init\.d|"

@@ -37,6 +37,7 @@ export const TAG_INFO: Record<string, string> = {
   execution: "Makes a file executable or runs a dropped payload",
   botnet: "Matches known IoT botnet patterns (Mirai, Gafgyt, ...)",
   "defense-evasion": "Disables protections or kills competing processes",
+  "honeypot-check": "Tests whether this server is a honeypot (/proc, file counts, Cowrie paths, /tmp persistence)",
   "env-file": "Looks for a leaked .env file with secrets",
   "git-exposure": "Looks for an exposed .git folder",
   wordpress: "WordPress login, admin or XML-RPC probing",
@@ -64,6 +65,7 @@ const CRITICAL_TAGS = new Set([
 
 export function tagTone(tag: string): Tone {
   if (CRITICAL_TAGS.has(tag)) return "critical";
+  if (tag === "honeypot-check") return "honey";
   if (tag === "scanner" || tag === "no-user-agent" || tag === "recon") return "neutral";
   return "serious";
 }

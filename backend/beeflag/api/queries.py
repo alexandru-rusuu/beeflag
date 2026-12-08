@@ -7,6 +7,8 @@ import sqlite3
 import time
 from typing import Any
 
+from ..classify import HONEYPOT_CHECK, classify_command
+
 RANGES = {"1h": 3600, "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "all": None}
 BUCKETS = {"1h": 60, "24h": 3600, "7d": 2 * 3600, "30d": 6 * 3600, "all": 86400}
 
@@ -213,7 +215,60 @@ def commands(conn: sqlite3.Connection, window: Window, limit: int = 20) -> dict[
             "SELECT url, COUNT(*) AS count, COUNT(DISTINCT src_ip) AS ips,"
             " MIN(ts) AS first_seen, MAX(ts) AS last_seen FROM downloads WHERE ts >= ?"
             " GROUP BY url ORDER BY last_seen DESC LIMIT 100", (s,))),
+        "probes": honeypot_probes(conn, window),
     }
+
+
+#: what an attacker does once they trust the box; any of it after the probes means we passed
+_PAYLOAD_TAGS = {"download", "persistence", "miner", "execution", "botnet", "credential-change",
+                 "defense-evasion"}
+RETURN_GAP = 600  # a new session this long after the probes counts as coming back
+GIVE_UP_AFTER = 3600  # silent this long after probing: they probably flagged us
+
+
+def honeypot_probes(conn: sqlite3.Connection, window: Window,
+                    now: float | None = None) -> list[dict[str, Any]]:
+    """IPs that ran honeypot-detection checks, and whether we seem to have passed.
+
+    Commands are re-classified here, so probes recorded before the tag existed count too.
+    ``verdict`` is ``fooled`` (they went on to attack or came back), ``detected`` (they
+    probed, went quiet and never returned) or ``watching`` (too early to tell).
+    """
+    now = time.time() if now is None else now
+    by_ip: dict[str, list[tuple[float, str]]] = {}
+    for ip, ts, command in conn.execute(
+            "SELECT src_ip, ts, command FROM ssh_commands WHERE ts >= ? ORDER BY ts",
+            (window.since,)):
+        by_ip.setdefault(ip, []).append((ts, command))
+    result = []
+    for ip, commands in by_ip.items():
+        checks = [(ts, c) for ts, c in commands if HONEYPOT_CHECK.search(c)]
+        if not checks:
+            continue
+        first, last = checks[0][0], checks[-1][0]
+        attacked = any(ts > first and _PAYLOAD_TAGS & set(classify_command(c))
+                       for ts, c in commands)
+        returned = conn.execute(
+            "SELECT COUNT(*) FROM ssh_sessions WHERE src_ip = ? AND started_at > ?",
+            (ip, last + RETURN_GAP)).fetchone()[0]
+        info = conn.execute("SELECT country_code, country, as_org, last_seen FROM ips"
+                            " WHERE ip = ?", (ip,)).fetchone()
+        last_seen = max(info["last_seen"] if info else 0, commands[-1][0])
+        if attacked or returned:
+            verdict = "fooled"
+        elif now - last_seen > GIVE_UP_AFTER:
+            verdict = "detected"
+        else:
+            verdict = "watching"
+        result.append({
+            "ip": ip, "checks": len(checks), "first_probe": first, "last_probe": last,
+            "last_seen": last_seen, "attacked_after": attacked, "returned": returned,
+            "verdict": verdict, "sample": checks[0][1][:200],
+            "country_code": info["country_code"] if info else None,
+            "country": info["country"] if info else None,
+            "as_org": info["as_org"] if info else None,
+        })
+    return sorted(result, key=lambda r: r["last_probe"], reverse=True)
 
 
 def http_stats(conn: sqlite3.Connection, window: Window, limit: int = 15) -> dict[str, Any]:

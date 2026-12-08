@@ -88,10 +88,26 @@ export interface Download {
   last_seen: number;
 }
 
+export interface HoneypotProbe {
+  ip: string;
+  checks: number;
+  first_probe: number;
+  last_probe: number;
+  last_seen: number;
+  attacked_after: boolean;
+  returned: number;
+  verdict: "fooled" | "detected" | "watching";
+  sample: string;
+  country_code: string | null;
+  country: string | null;
+  as_org: string | null;
+}
+
 export interface CommandStats {
   top: ValueCount[];
   tags: ValueCount[];
   downloads: Download[];
+  probes: HoneypotProbe[];
 }
 
 export interface HttpStats {
