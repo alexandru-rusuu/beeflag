@@ -88,3 +88,16 @@ def test_head_and_tail_bytes_and_offsets():
     assert run(shell, "tail -n +2 /tmp/f") == "line2\nline3\n"
     assert run(shell, "tail -n 1 /tmp/f") == "line3\n"
     assert run(shell, "cat /tmp/f | head -n 1") == "abcdef\n"
+
+
+def test_gpu_hunter_commands_look_real():
+    shell = FakeShell()
+    assert run(shell, "lspci | grep VGA -c") == "1\n"
+    vga = run(shell, "lspci | grep VGA | cut -f5- -d ' '")
+    assert len(vga.split()) > 1  # the whole vendor and model, not one word
+    assert run(shell, "echo a:b:c:d | cut -d: -f2-3") == "b:c\n"
+    assert run(shell, "echo abcdef | cut -c2-4") == "bcd\n"
+    assert run(shell, "printf 'x\ny\n' | grep . -c") == "2\n"
+    up = run(shell, "uptime -p")
+    assert up.startswith("up ") and "week" in up
+    assert " 1 hours" not in up and " 1 minutes" not in up
