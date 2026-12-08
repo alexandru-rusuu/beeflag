@@ -28,6 +28,9 @@ HONEYPOT_CHECK = re.compile(
 
 _COMMAND_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("honeypot-check", HONEYPOT_CHECK),
+    ("wallet-theft", re.compile(
+        r"keypair\.json|/keystore\b|keystore/UTC--|\.config/solana|\.ethereum/|wallet\.dat|"
+        r"\bmnemonic|seed[ _-]?phrase|\.electrum|\.bitcoin/|password\.txt|jwt\.hex", re.I)),
     ("recon", re.compile(r"/proc/(cpuinfo|meminfo|version|uptime)|/etc/(issue|os-release)", re.I)),
     ("persistence", re.compile(
         r"authorized_keys|crontab|/etc/rc\.local|systemctl\s+enable|/etc/init\.d|"
