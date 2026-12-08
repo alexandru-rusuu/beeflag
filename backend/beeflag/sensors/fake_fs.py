@@ -405,6 +405,69 @@ _PASSWD_EXTRA = (
 )
 
 
+#: users that bots try on blockchain nodes; logging in as one shows a node worth robbing
+SOLANA_USERS = {"solana", "sol", "firedancer", "validator", "agave", "jito"}
+EVM_USERS = {"blockscout", "geth", "eth", "ethereum", "erigon", "nethermind", "besu", "node",
+             "bsc", "polygon", "avalanche"}
+
+
+def crypto_bait(hostname: str, username: str, home: str) -> dict[str, str]:
+    """Wallet and validator key files for the node a crypto-hunting bot expects to find.
+
+    The keys are random bytes seeded by the hostname: they look real but control nothing.
+    """
+    rng = random.Random(f"{hostname}:{username}:keys")
+    if username in SOLANA_USERS:
+        def keypair() -> str:
+            return "[" + ",".join(str(rng.randrange(256)) for _ in range(64)) + "]"
+        return {
+            f"{home}/validator-keypair.json": keypair(),
+            f"{home}/vote-account-keypair.json": keypair(),
+            f"{home}/authorized-withdrawer-keypair.json": keypair(),
+            f"{home}/.config/solana/id.json": keypair(),
+            f"{home}/.config/solana/cli/config.yml":
+                "---\njson_rpc_url: https://api.mainnet-beta.solana.com\nwebsocket_url: ''\n"
+                f"keypair_path: {home}/.config/solana/id.json\naddress_labels:\n"
+                "  '11111111111111111111111111111111': System Program\ncommitment: confirmed\n",
+            f"{home}/start-validator.sh":
+                "#!/bin/bash\nexec agave-validator \\\n"
+                f"  --identity {home}/validator-keypair.json \\\n"
+                f"  --vote-account {home}/vote-account-keypair.json \\\n"
+                "  --ledger /mnt/ledger --accounts /mnt/accounts \\\n"
+                "  --rpc-port 8899 --dynamic-port-range 8000-8020 \\\n"
+                "  --entrypoint entrypoint.mainnet-beta.solana.com:8001 \\\n"
+                "  --expected-genesis-hash 5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d \\\n"
+                "  --wal-recovery-mode skip_any_corrupted_record --limit-ledger-size\n",
+        }
+    if username in EVM_USERS:
+        address = "".join(rng.choice("0123456789abcdef") for _ in range(40))
+        cipher = "".join(rng.choice("0123456789abcdef") for _ in range(64))
+        salt = "".join(rng.choice("0123456789abcdef") for _ in range(64))
+        keystore = (
+            '{"address":"' + address + '","crypto":{"cipher":"aes-128-ctr","ciphertext":"'
+            + cipher + '","cipherparams":{"iv":"' + salt[:32] + '"},"kdf":"scrypt",'
+            '"kdfparams":{"dklen":32,"n":262144,"p":1,"r":8,"salt":"' + salt + '"},'
+            '"mac":"' + cipher[::-1] + '"},"id":"6f3a1c2e-8b9d-4e7f-a1b2-c3d4e5f60718",'
+            '"version":3}'
+        )
+        return {
+            f"{home}/.ethereum/keystore/UTC--2025-11-02T09-14-27.519843021Z--{address}":
+                keystore,
+            f"{home}/.ethereum/password.txt": "Validator2025!\n",
+            f"{home}/blockscout/.env":
+                "DATABASE_URL=postgresql://blockscout:Bsc0ut_db_2025@localhost:5432/blockscout\n"
+                "ETHEREUM_JSONRPC_VARIANT=geth\n"
+                "ETHEREUM_JSONRPC_HTTP_URL=http://127.0.0.1:8545/\n"
+                "ETHEREUM_JSONRPC_TRACE_URL=http://127.0.0.1:8545/\n"
+                f"SECRET_KEY_BASE={cipher}{salt}\nCOIN=ETH\nPORT=4000\n",
+            f"{home}/start-geth.sh":
+                "#!/bin/bash\nexec geth --mainnet --syncmode snap --http --http.addr 127.0.0.1 "
+                "--http.api eth,net,web3 --authrpc.jwtsecret /secrets/jwt.hex "
+                f"--keystore {home}/.ethereum/keystore\n",
+        }
+    return {}
+
+
 def base_files(hostname: str, username: str, honeytokens: Honeytokens | None = None,
                machine: Machine = DREAM) -> dict[str, str]:
     home = "/root" if username == "root" else f"/home/{username}"
@@ -459,6 +522,12 @@ def base_files(hostname: str, username: str, honeytokens: Honeytokens | None = N
         "LABEL=UEFI\t/boot/efi\tvfat\tumask=0077\t0 1\n"
         + ("/dev/nvme1n1\t/data\txfs\tdefaults,noatime\t0 2\n" if machine.data_disk else ""),
     }
+    if username != "root" and f"\n{username}:" not in files["/etc/passwd"]:
+        # whoever logged in has to exist, or "grep $USER /etc/passwd" gives us away
+        files["/etc/passwd"] += f"{username}:x:1002:1002:,,,:{home}:/bin/bash\n"
+        files["/etc/shadow"] += f"{username}:$6$Rk2.pVd1$Jq8Zw3:19790:0:99999:7:::\n"
+        files["/etc/group"] += f"{username}:x:1002:\n"
+    files.update(crypto_bait(hostname, username, home))
     if honeytokens is not None:
         files[f"{home}/.aws/credentials"] = honeytokens.aws_credentials()
         files["/var/www/html/.env"] = honeytokens.env_file()

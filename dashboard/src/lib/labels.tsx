@@ -37,6 +37,7 @@ export const TAG_INFO: Record<string, string> = {
   execution: "Makes a file executable or runs a dropped payload",
   botnet: "Matches known IoT botnet patterns (Mirai, Gafgyt, ...)",
   "defense-evasion": "Disables protections or kills competing processes",
+  "wallet-theft": "Goes for crypto wallets or validator keys (keypair.json, keystore, seed phrases)",
   "honeypot-check": "Tests whether this server is a honeypot (/proc, file counts, Cowrie paths, /tmp persistence)",
   "env-file": "Looks for a leaked .env file with secrets",
   "git-exposure": "Looks for an exposed .git folder",
@@ -60,7 +61,7 @@ export const TAG_INFO: Record<string, string> = {
 
 const CRITICAL_TAGS = new Set([
   "download", "miner", "botnet", "persistence", "log4shell", "shellshock", "router-exploit",
-  "php-rce", "command-injection", "sql-injection",
+  "php-rce", "command-injection", "sql-injection", "wallet-theft",
 ]);
 
 export function tagTone(tag: string): Tone {

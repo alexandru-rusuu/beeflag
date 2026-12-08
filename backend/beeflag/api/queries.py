@@ -221,7 +221,7 @@ def commands(conn: sqlite3.Connection, window: Window, limit: int = 20) -> dict[
 
 #: what an attacker does once they trust the box; any of it after the probes means we passed
 _PAYLOAD_TAGS = {"download", "persistence", "miner", "execution", "botnet", "credential-change",
-                 "defense-evasion"}
+                 "wallet-theft", "defense-evasion"}
 RETURN_GAP = 600  # a new session this long after the probes counts as coming back
 GIVE_UP_AFTER = 3600  # silent this long after probing: they probably flagged us
 

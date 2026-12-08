@@ -884,8 +884,12 @@ class FakeShell:
     def _id(self, args: list[str], stdin: str) -> Result:
         if self.is_root:
             return "uid=0(root) gid=0(root) groups=0(root)\n", "", 0
-        u = self.username
-        return f"uid=1000({u}) gid=1000({u}) groups=1000({u}),27(sudo)\n", "", 0
+        u, uid = self.username, "1000"
+        for line in (self.fs.read("/etc/passwd") or "").splitlines():  # agree with passwd
+            fields = line.split(":")
+            if fields[0] == u and len(fields) > 2:
+                uid = fields[2]
+        return f"uid={uid}({u}) gid={uid}({u}) groups={uid}({u}),27(sudo)\n", "", 0
 
     def _cd(self, args: list[str], stdin: str) -> Result:
         target = self._path(args[0]) if args and args[0] != "-" else self.home
