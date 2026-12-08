@@ -413,6 +413,74 @@ EVM_USERS = {"blockscout", "geth", "eth", "ethereum", "erigon", "nethermind", "b
              "reth", "teku", "nimbus", "lodestar"}
 
 
+#: service accounts left with a default password; each gets the config its service keeps
+_SERVICE_FILES: dict[str, dict[str, str]] = {
+    "kafka": {
+        "kafka/config/server.properties":
+            "broker.id=0\nlisteners=SASL_PLAINTEXT://0.0.0.0:9092\n"
+            "sasl.enabled.mechanisms=PLAIN\nlog.dirs=/var/lib/kafka/logs\n"
+            "zookeeper.connect=localhost:2181\n",
+        "kafka/config/kafka_server_jaas.conf":
+            "KafkaServer {\n  org.apache.kafka.common.security.plain.PlainLoginModule required\n"
+            '  username="admin"\n  password="K@fka-admin-2025"\n'
+            '  user_admin="K@fka-admin-2025"\n  user_producer="pr0ducer!";\n};\n',
+    },
+    "hadoop": {
+        "hadoop/etc/hadoop/core-site.xml":
+            "<configuration>\n  <property><name>fs.defaultFS</name>"
+            "<value>hdfs://namenode:9000</value></property>\n  <property>"
+            "<name>fs.s3a.access.key</name><value>AKIA4HADOOPBACKUP7Q2</value></property>\n"
+            "</configuration>\n",
+    },
+    "elastic": {
+        "elasticsearch/config/elasticsearch.yml":
+            "cluster.name: prod-logs\nnetwork.host: 0.0.0.0\nhttp.port: 9200\n"
+            "xpack.security.enabled: true\n",
+        ".elastic_password": "elastic:Elast1c_Prod#2025\n",
+    },
+    "redis": {"redis.conf": "bind 0.0.0.0\nport 6379\nrequirepass R3dis_cache_2025\n"},
+    "postgres": {".pgpass": "localhost:5432:*:postgres:Pg_Sup3r_2025\n"
+                 "db-replica:5432:app:app_rw:appRW!2025\n"},
+    "jenkins": {
+        "secrets/initialAdminPassword": "3f9d2a7c1e8b4f6a9d0c5e2b7a1f4c8d\n",
+        "credentials.xml": "<com.cloudbees.plugins.credentials.SystemCredentialsProvider>\n"
+        "  <id>github-deploy</id><username>ci-bot</username>"
+        "<password>{AQAAABAAAAAQx2Ff9v0Kz3}</password>\n"
+        "</com.cloudbees.plugins.credentials.SystemCredentialsProvider>\n",
+    },
+    "tomcat": {"conf/tomcat-users.xml":
+               '<tomcat-users>\n  <user username="admin" password="T0mcat!admin" '
+               'roles="manager-gui,admin-gui"/>\n</tomcat-users>\n'},
+    "odoo": {"odoo.conf": "[options]\nadmin_passwd = 0doo_master_2025\ndb_host = localhost\n"
+             "db_user = odoo\ndb_password = odoo_db_pw\nhttp_port = 8069\n"},
+    "erp": {"erp/.env": "DB_HOST=127.0.0.1\nDB_USER=erp\nDB_PASSWORD=Erp#Prod2025\n"
+            "SMTP_PASSWORD=mail-erp-2025\n"},
+    "zabbix": {"zabbix_server.conf": "DBHost=localhost\nDBName=zabbix\nDBUser=zabbix\n"
+               "DBPassword=Zbx_db_2025\n"},
+    "gitlab": {"gitlab-runner/config.toml":
+               'concurrent = 4\n[[runners]]\n  name = "prod-runner"\n'
+               '  url = "https://gitlab.internal/"\n  token = "glrt-'
+               + "x8Fq2LmP9vRtY3sK6wZa"  # split so scanners do not take it for a real token
+               + '"\n'
+               '  executor = "shell"\n'},
+    "minecraft": {"server.properties": "server-port=25565\nenable-rcon=true\n"
+                  "rcon.password=mc-rcon-2025\nmotd=survival\n"},
+    "ftp": {"ftp_accounts.txt": "backup:Backup2025!\nuploads:upl0ad\n"},
+}
+SERVICE_USERS = set(_SERVICE_FILES) | {
+    "mapr", "msc", "hdfs", "yarn", "spark", "zookeeper", "es", "elasticsearch", "kibana",
+    "logstash", "grafana", "prometheus", "nagios", "rabbitmq", "mongodb", "mongo", "mysql",
+    "oracle", "sonar", "nexus", "teamcity", "steam", "ts3", "teamspeak", "nginx", "apache",
+    "docker", "ansible", "terraform", "vagrant", "airflow", "superset", "metabase", "jira",
+    "confluence", "bitbucket", "sftp", "backup", "svn", "squid", "asterisk", "openvpn",
+}
+
+
+def service_bait(username: str, home: str) -> dict[str, str]:
+    """The config files the service behind ``username`` would leave in its home."""
+    return {f"{home}/{path}": text for path, text in _SERVICE_FILES.get(username, {}).items()}
+
+
 def crypto_bait(hostname: str, username: str, home: str) -> dict[str, str]:
     """Wallet and validator key files for the node a crypto-hunting bot expects to find.
 
@@ -530,6 +598,7 @@ def base_files(hostname: str, username: str, honeytokens: Honeytokens | None = N
         files["/etc/shadow"] += f"{username}:$6$Rk2.pVd1$Jq8Zw3:19790:0:99999:7:::\n"
         files["/etc/group"] += f"{username}:x:1002:\n"
     files.update(crypto_bait(hostname, username, home))
+    files.update(service_bait(username, home))
     if honeytokens is not None:
         files[f"{home}/.aws/credentials"] = honeytokens.aws_credentials()
         files["/var/www/html/.env"] = honeytokens.env_file()

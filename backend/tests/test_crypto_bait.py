@@ -52,4 +52,4 @@ def test_crossed_node_credentials_from_the_wild():
     for user, password in [("solana", "firedancer"), ("ubuntu", "shredstream"),
                            ("shredstream", "shredstream"), ("eigen", "eigen")]:
         assert policy.allows(user, password), (user, password)
-    assert not policy.allows("mapr", "mapr")
+    assert not policy.allows("zq9xk", "zq9xk")
