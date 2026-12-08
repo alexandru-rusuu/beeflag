@@ -39,6 +39,7 @@ WEAK_USERS = {
     "support", "ftpuser", "git", "postgres", "mysql", "debian", "centos", "ec2-user", "dev",
     "deploy", "server", "default", "operator", "service", "sysadmin", "www", "web",
 } | SOLANA_USERS | EVM_USERS  # bots hunting blockchain nodes: let them in and watch
+CRYPTO_USERS = SOLANA_USERS | EVM_USERS
 WEAK_PASSWORDS = {
     "123456", "1234", "12345", "12345678", "123456789", "1234567890", "password",
     "password1", "Password", "passw0rd", "P@ssw0rd", "admin", "admin123", "admin@123",
@@ -91,6 +92,8 @@ class LoginPolicy:
             return True
         if self.mode == "none":
             return False
+        if username in WEAK_USERS and password in CRYPTO_USERS:
+            return True  # node bots cross names: solana/firedancer, ubuntu/shredstream
         return username in WEAK_USERS and (password in WEAK_PASSWORDS or password == username)
 
 

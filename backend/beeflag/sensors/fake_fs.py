@@ -406,9 +406,11 @@ _PASSWD_EXTRA = (
 
 
 #: users that bots try on blockchain nodes; logging in as one shows a node worth robbing
-SOLANA_USERS = {"solana", "sol", "firedancer", "validator", "agave", "jito"}
+SOLANA_USERS = {"solana", "sol", "firedancer", "validator", "agave", "jito", "shredstream",
+                "jito-relayer", "solv"}
 EVM_USERS = {"blockscout", "geth", "eth", "ethereum", "erigon", "nethermind", "besu", "node",
-             "bsc", "polygon", "avalanche"}
+             "bsc", "polygon", "avalanche", "eigen", "eigenlayer", "lighthouse", "prysm",
+             "reth", "teku", "nimbus", "lodestar"}
 
 
 def crypto_bait(hostname: str, username: str, home: str) -> dict[str, str]:

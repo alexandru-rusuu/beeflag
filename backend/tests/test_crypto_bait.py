@@ -45,3 +45,11 @@ def test_reading_keys_is_tagged():
     assert "wallet-theft" in classify_command("cat ~/validator-keypair.json")
     assert "wallet-theft" in classify_command("tar czf /tmp/k.tgz ~/.ethereum/keystore")
     assert "wallet-theft" not in classify_command("ls -la")
+
+
+def test_crossed_node_credentials_from_the_wild():
+    policy = LoginPolicy("weak")
+    for user, password in [("solana", "firedancer"), ("ubuntu", "shredstream"),
+                           ("shredstream", "shredstream"), ("eigen", "eigen")]:
+        assert policy.allows(user, password), (user, password)
+    assert not policy.allows("mapr", "mapr")
