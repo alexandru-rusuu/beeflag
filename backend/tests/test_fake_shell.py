@@ -77,3 +77,14 @@ def test_exit():
     shell = FakeShell()
     shell.run("exit")
     assert shell.exited
+
+
+def test_head_and_tail_bytes_and_offsets():
+    shell = FakeShell()
+    run(shell, "printf 'abcdef\nline2\nline3\n' > /tmp/f")
+    assert run(shell, "head -c 3 /tmp/f") == "abc"
+    assert run(shell, "head -c3 /tmp/f") == "abc"
+    assert run(shell, "tail -c 6 /tmp/f") == "line3\n"
+    assert run(shell, "tail -n +2 /tmp/f") == "line2\nline3\n"
+    assert run(shell, "tail -n 1 /tmp/f") == "line3\n"
+    assert run(shell, "cat /tmp/f | head -n 1") == "abcdef\n"

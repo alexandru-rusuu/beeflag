@@ -1514,14 +1514,56 @@ class FakeShell:
             i += 1
         return count, rest
 
+    @staticmethod
+    def _bytes_arg(args: list[str]) -> tuple[str | None, list[str]]:
+        """``-c N`` / ``-cN`` / ``--bytes=N``: the raw count (may start with +), other args."""
+        count, rest, i = None, [], 0
+        while i < len(args):
+            arg = args[i]
+            if arg == "-c" and i + 1 < len(args):
+                count, i = args[i + 1], i + 1
+            elif arg.startswith("-c") and len(arg) > 2:
+                count = arg[2:]
+            elif arg.startswith("--bytes="):
+                count = arg[8:]
+            else:
+                rest.append(arg)
+            i += 1
+        return count, rest
+
     def _head(self, args: list[str], stdin: str) -> Result:
+        raw, args = self._bytes_arg(args)
+        if raw is not None:
+            files = [a for a in args if not a.startswith("-")]
+            n = int(re.sub(r"\D", "", raw) or 0)
+            data = self._input(files, stdin).encode("utf-8", "surrogateescape")
+            return data[:n].decode("utf-8", "replace"), "", 0
         count, files = self._count_arg(args)
         lines = self._input(files, stdin).splitlines(keepends=True)
         return "".join(lines[:count]), "", 0
 
     def _tail(self, args: list[str], stdin: str) -> Result:
-        count, files = self._count_arg(args)
+        raw, args = self._bytes_arg(args)
+        if raw is not None:
+            files = [a for a in args if not a.startswith("-")]
+            n = int(re.sub(r"\D", "", raw) or 0)
+            data = self._input(files, stdin).encode("utf-8", "surrogateescape")
+            chunk = data[max(n - 1, 0):] if raw.startswith("+") else (data[-n:] if n else b"")
+            return chunk.decode("utf-8", "replace"), "", 0
+        from_line, rest, i = None, [], 0
+        while i < len(args):  # pull out "-n +N", "-n+N" and "+N"
+            arg = args[i]
+            if arg == "-n" and i + 1 < len(args) and args[i + 1].startswith("+"):
+                from_line, i = args[i + 1], i + 1
+            elif re.fullmatch(r"(-n)?\+\d+", arg):
+                from_line = arg.removeprefix("-n")
+            else:
+                rest.append(arg)
+            i += 1
+        count, files = self._count_arg(rest)
         lines = self._input(files, stdin).splitlines(keepends=True)
+        if from_line is not None:  # tail -n +N: from line N on
+            return "".join(lines[max(int(from_line[1:]) - 1, 0):]), "", 0
         return "".join(lines[-count:] if count else []), "", 0
 
     def _awk(self, args: list[str], stdin: str) -> Result:
