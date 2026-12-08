@@ -1,0 +1,65 @@
+# BeeFlag: two containers from one image.
+#   sensor: the SSH and HTTP honeypots, the only thing exposed to the internet
+#   api:    REST API + dashboard, published on 127.0.0.1 only (reach it with an SSH tunnel)
+# Settings come from .env (copy .env.example). See docs/DEPLOY.md.
+name: beeflag
+
+x-hardened: &hardened
+  image: beeflag:local
+  build: .
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:size=16m"]
+  restart: unless-stopped
+  volumes:
+    - beeflag-data:/data
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+services:
+  sensor:
+    <<: *hardened
+    command: ["sensor"]
+    environment:
+      BEEFLAG_SENSOR_NAME: ${BEEFLAG_SENSOR_NAME:-beeflag-01}
+      BEEFLAG_SSH_HOSTNAME: ${BEEFLAG_SSH_HOSTNAME:-srv-prod-01}
+      BEEFLAG_SSH_LOGIN_POLICY: ${BEEFLAG_SSH_LOGIN_POLICY:-weak}
+    ports:
+      # host port : container port (the container always listens on 2222 and 8080)
+      - "${BEEFLAG_SSH_PORT:-2222}:2222"
+      - "${BEEFLAG_HTTP_PORT:-8080}:8080"
+    networks: [sensor]
+    mem_limit: 256m
+    pids_limit: 128
+
+  api:
+    <<: *hardened
+    command: ["api"]
+    environment:
+      BEEFLAG_DASHBOARD_USER: ${BEEFLAG_DASHBOARD_USER:-admin}
+      BEEFLAG_DASHBOARD_PASSWORD: ${BEEFLAG_DASHBOARD_PASSWORD:-}
+      BEEFLAG_GEOIP_AUTO_UPDATE: ${BEEFLAG_GEOIP_AUTO_UPDATE:-1}
+    ports:
+      - "127.0.0.1:${BEEFLAG_API_PORT:-8000}:8000"
+    networks: [api]
+    depends_on: [sensor]
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  beeflag-data:
+
+networks:
+  # Fixed subnet so the host firewall can block every outbound connection from the sensor
+  # (docs/DEPLOY.md, "Block outbound traffic from the sensor").
+  sensor:
+    ipam:
+      config:
+        - subnet: 172.30.10.0/24
+  api:

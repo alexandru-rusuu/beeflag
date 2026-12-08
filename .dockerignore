@@ -1,0 +1,17 @@
+.git
+.github
+.venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.ruff_cache
+**/*.egg-info
+backend/tests
+dashboard/node_modules
+dashboard/dist
+data
+docs
+*.db
+*.db-*
+*.mmdb*
+.env
