@@ -228,19 +228,25 @@ def _weighted(rng: random.Random, items: list[tuple]) -> tuple:
     return rng.choices(items, weights=[i[0] for i in items])[0]
 
 
+WORLD_SEED = 20261208
+
+
 class Simulator:
     def __init__(self, store: Store, seed: int | None = None, actors: int = 600):
         self.store = store
         self.rng = random.Random(seed)
         self.policy = LoginPolicy("weak")
+        # The cast of attackers is always the same, so an IP keeps its country, network and
+        # habits across runs (a backfill followed by --live); only what they do is random.
+        cast = random.Random(WORLD_SEED)
         addresses = [f"{net}{n}" for net in TEST_NETS for n in range(1, 255)]
         addresses = [a for a in addresses if a not in MALWARE_HOSTS]
-        self.rng.shuffle(addresses)
-        self.actors = [self._actor(ip) for ip in addresses[: min(actors, len(addresses))]]
+        cast.shuffle(addresses)
+        self.actors = [self._actor(ip, cast) for ip in addresses[: min(actors, len(addresses))]]
         self.spikes = []
 
-    def _actor(self, ip: str) -> Actor:
-        rng = self.rng
+    @staticmethod
+    def _actor(ip: str, rng: random.Random) -> Actor:
         behaviour = _weighted(rng, BEHAVIOURS)[1]
         return Actor(
             ip=ip,
