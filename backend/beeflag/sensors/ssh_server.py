@@ -1,0 +1,273 @@
+"""The SSH honeypot.
+
+It looks like a stock Ubuntu OpenSSH server, records every login attempt, lets weak
+credentials in, and hands the attacker a :class:`FakeShell`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+import uuid
+from pathlib import Path
+
+import asyncssh
+from asyncssh.encryption import get_default_encryption_algs
+from asyncssh.kex import get_default_kex_algs
+from asyncssh.mac import get_default_mac_algs
+
+from ..classify import classify_command, extract_urls
+from ..config import Settings
+from ..store import Recorder
+from .fake_shell import FakeShell
+
+log = logging.getLogger("beeflag.ssh")
+
+IDLE_TIMEOUT = 180  # seconds without input before an interactive shell is closed
+MAX_SESSION = 15 * 60  # hard limit for one session
+MAX_COMMANDS = 300
+MAX_LINE = 8192
+MAX_FAILED_AUTH = 6  # OpenSSH's default MaxAuthTries
+
+WEAK_USERS = {
+    "root", "admin", "administrator", "user", "ubuntu", "test", "guest", "pi", "oracle",
+    "support", "ftpuser", "git", "postgres", "mysql", "debian", "centos", "ec2-user", "dev",
+    "deploy", "server", "default", "operator", "service", "sysadmin", "www", "web",
+}
+WEAK_PASSWORDS = {
+    "123456", "1234", "12345", "12345678", "123456789", "1234567890", "password",
+    "password1", "Password", "passw0rd", "P@ssw0rd", "admin", "admin123", "admin@123",
+    "root", "root123", "toor", "qwerty", "qwerty123", "123123", "111111", "000000",
+    "abc123", "test", "test123", "guest", "default", "changeme", "letmein", "welcome",
+    "ubuntu", "raspberry", "1q2w3e4r", "1qaz2wsx", "zaq12wsx", "pass", "123qwe", "Aa123456",
+}
+
+# Old bots still speak these; asyncssh only enables them when asked.
+LEGACY_KEX = ["diffie-hellman-group-exchange-sha1", "diffie-hellman-group1-sha1"]
+LEGACY_CIPHERS = ["aes128-cbc", "aes256-cbc", "3des-cbc"]
+LEGACY_MACS = ["hmac-md5", "hmac-sha1-96"]
+
+
+def _normalize_ip(ip: str) -> str:
+    return ip[7:] if ip.startswith("::ffff:") else ip
+
+
+class LoginPolicy:
+    """Decides which logins "succeed": ``weak`` (default), ``all`` or ``none``."""
+
+    def __init__(self, mode: str = "weak"):
+        if mode not in {"weak", "all", "none"}:
+            raise ValueError(f"unknown login policy {mode!r}")
+        self.mode = mode
+
+    def allows(self, username: str, password: str) -> bool:
+        if self.mode == "all":
+            return True
+        if self.mode == "none":
+            return False
+        return username in WEAK_USERS and (password in WEAK_PASSWORDS or password == username)
+
+
+class SensorContext:
+    def __init__(self, settings: Settings, recorder: Recorder):
+        self.settings = settings
+        self.recorder = recorder
+        self.store = recorder.store
+        self.policy = LoginPolicy(settings.ssh_login_policy)
+
+
+class HoneypotServer(asyncssh.SSHServer):
+    """One instance per incoming connection."""
+
+    def __init__(self, ctx: SensorContext):
+        self.ctx = ctx
+        self.session_id = uuid.uuid4().hex
+        self.src_ip = "0.0.0.0"
+        self.src_port: int | None = None
+        self.username = "root"
+        self.failed_auth = 0
+        self._conn: asyncssh.SSHServerConnection | None = None
+        self._version_recorded = False
+
+    @property
+    def sensor(self) -> str:
+        return self.ctx.settings.sensor_name
+
+    def _record(self, fn, /, *args, **kwargs) -> None:
+        self.ctx.recorder.submit(fn, self.session_id, self.sensor, self.src_ip,
+                                 self.src_port, *args, **kwargs)
+
+    def _record_version(self) -> None:
+        if self._version_recorded or self._conn is None:
+            return
+        version = self._conn.get_extra_info("client_version")
+        if version:
+            self._version_recorded = True
+            self._record(self.ctx.store.record_ssh_client_version, version)
+
+    # -- connection lifecycle --------------------------------------------------------------
+
+    def connection_made(self, conn: asyncssh.SSHServerConnection) -> None:
+        self._conn = conn
+        peer = conn.get_extra_info("peername") or ("0.0.0.0", None)
+        self.src_ip, self.src_port = _normalize_ip(peer[0]), peer[1]
+        conn.set_extra_info(beeflag_server=self)
+        log.info("SSH connection from %s:%s", self.src_ip, self.src_port)
+        self._record(self.ctx.store.record_ssh_connect)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self._record_version()
+        self._record(self.ctx.store.record_ssh_disconnect)
+
+    # -- authentication --------------------------------------------------------------------
+
+    def begin_auth(self, username: str) -> bool:
+        self._record_version()
+        return True  # always ask for credentials
+
+    def password_auth_supported(self) -> bool:
+        return True
+
+    def validate_password(self, username: str, password: str) -> bool:
+        success = self.ctx.policy.allows(username, password)
+        self._record(self.ctx.store.record_ssh_auth, method="password", username=username,
+                     password=password, success=success)
+        if success:
+            self.username = username
+            log.info("SSH login accepted for %s from %s", username, self.src_ip)
+        else:
+            self._count_failure()
+        return success
+
+    def public_key_auth_supported(self) -> bool:
+        return True
+
+    def validate_public_key(self, username: str, key: asyncssh.SSHKey) -> bool:
+        self._record(self.ctx.store.record_ssh_auth, method="publickey", username=username,
+                     key_type=key.get_algorithm(), key_fingerprint=key.get_fingerprint(),
+                     success=False)
+        self._count_failure()
+        return False
+
+    def kbdint_auth_supported(self) -> bool:
+        return False
+
+    def _count_failure(self) -> None:
+        self.failed_auth += 1
+        if self.failed_auth >= MAX_FAILED_AUTH and self._conn is not None:
+            asyncio.get_running_loop().call_later(0.2, self._conn.close)
+
+    # -- forwarding: recorded, always denied ------------------------------------------------
+
+    def connection_requested(self, dest_host: str, dest_port: int, orig_host: str,
+                             orig_port: int) -> bool:
+        self._record(self.ctx.store.record_ssh_tunnel, dest_host=dest_host,
+                     dest_port=dest_port)
+        return False
+
+    def server_requested(self, listen_host: str, listen_port: int) -> bool:
+        self._record(self.ctx.store.record_ssh_tunnel, dest_host=f"listen:{listen_host}",
+                     dest_port=listen_port)
+        return False
+
+
+def _record_command(server: HoneypotServer, command: str, output: str, mode: str) -> None:
+    server._record(
+        server.ctx.store.record_ssh_command, command=command, output=output, mode=mode,
+        tags=classify_command(command), urls=extract_urls(command),
+    )
+
+
+async def handle_process(process: asyncssh.SSHServerProcess) -> None:
+    server: HoneypotServer = process.get_extra_info("beeflag_server")
+    shell = FakeShell(server.ctx.settings.ssh_hostname, server.username, server.src_ip)
+
+    if process.subsystem:  # sftp and friends are not offered
+        process.exit(1)
+        return
+
+    if process.command is not None:  # "ssh host <command>"
+        command = process.command[:MAX_LINE]
+        output, status = shell.run(command)
+        _record_command(server, command, output, "exec")
+        process.stdout.write(output)
+        process.exit(status)
+        return
+
+    started = time.monotonic()
+    process.stdout.write(shell.motd() + "\n")
+    commands = 0
+    while not shell.exited and commands < MAX_COMMANDS:
+        process.stdout.write(shell.prompt)
+        remaining = MAX_SESSION - (time.monotonic() - started)
+        if remaining <= 0:
+            break
+        try:
+            line = await asyncio.wait_for(process.stdin.readline(),
+                                          timeout=min(IDLE_TIMEOUT, remaining))
+        except (asyncssh.TerminalSizeChanged, asyncssh.BreakReceived,
+                asyncssh.SignalReceived):
+            process.stdout.write("\n")
+            continue
+        except (TimeoutError, asyncssh.Error, ConnectionError):
+            break
+        if not line:  # EOF
+            break
+        command = line.rstrip("\r\n")[:MAX_LINE]
+        if not command.strip():
+            continue
+        output, _ = shell.run(command)
+        commands += 1
+        _record_command(server, command, output, "shell")
+        if output:
+            process.stdout.write(output)
+    if shell.exited:
+        process.stdout.write("logout\n")
+    process.exit(0)
+
+
+def load_host_keys(key_dir: Path) -> list[asyncssh.SSHKey]:
+    """Load the server's host keys, creating them on first run so the fingerprint stays put."""
+    key_dir.mkdir(parents=True, exist_ok=True)
+    keys = []
+    for algorithm, name in (("ssh-ed25519", "ssh_host_ed25519_key"),
+                            ("ssh-rsa", "ssh_host_rsa_key")):
+        path = key_dir / name
+        if path.exists():
+            keys.append(asyncssh.read_private_key(str(path)))
+        else:
+            key = asyncssh.generate_private_key(algorithm, key_size=3072) \
+                if algorithm == "ssh-rsa" else asyncssh.generate_private_key(algorithm)
+            key.write_private_key(str(path))
+            keys.append(key)
+    return keys
+
+
+async def start_ssh_server(settings: Settings, recorder: Recorder,
+                           port: int | None = None) -> asyncssh.SSHAcceptor:
+    ctx = SensorContext(settings, recorder)
+    kex = [a.decode() for a in get_default_kex_algs()] + LEGACY_KEX
+    ciphers = [a.decode() for a in get_default_encryption_algs()]
+    macs = [a.decode() for a in get_default_mac_algs()]
+    return await asyncssh.create_server(
+        lambda: HoneypotServer(ctx),
+        settings.ssh_host,
+        settings.ssh_port if port is None else port,
+        server_host_keys=load_host_keys(settings.host_key_dir),
+        server_version=settings.ssh_version,
+        process_factory=handle_process,
+        encoding="utf-8",
+        errors="replace",
+        utf8_decode_errors="replace",
+        rdns_lookup=False,
+        kex_algs=kex,
+        encryption_algs=ciphers + LEGACY_CIPHERS,
+        mac_algs=macs + LEGACY_MACS,
+        login_timeout=60,
+        keepalive_interval=30,
+        keepalive_count_max=3,
+        allow_scp=False,
+        agent_forwarding=False,
+        x11_forwarding=False,
+    )
