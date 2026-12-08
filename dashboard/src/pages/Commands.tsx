@@ -1,14 +1,14 @@
-import { ShieldAlert } from "lucide-react";
+import { ScanSearch, ShieldAlert } from "lucide-react";
 import { Link } from "react-router";
 import { BarList } from "../charts/BarList";
 import { Mono, Tag } from "../components/bits";
 import { RangeControl, useRangeLabel } from "../components/Layout";
-import { Card, CopyButton, Empty, ErrorNote, Loading, PageHeader, table } from "../components/ui";
+import { Badge, Card, CopyButton, Empty, ErrorNote, IpLink, Loading, PageHeader, table } from "../components/ui";
 import { useApi } from "../lib/api";
 import { formatNumber, formatShortDateTime, timeAgo } from "../lib/format";
 import { TAG_INFO } from "../lib/labels";
 import { useRange } from "../lib/range";
-import type { CommandStats } from "../lib/types";
+import type { CommandStats, HoneypotProbe } from "../lib/types";
 
 export function CommandsPage() {
   const [range] = useRange();
@@ -53,6 +53,8 @@ export function CommandsPage() {
               }))}
             />
           </Card>
+
+          <ProbesCard probes={d.probes} />
 
           <Card
             className="lg:col-span-3"
@@ -112,5 +114,59 @@ export function CommandsPage() {
         </div>
       )}
     </>
+  );
+}
+
+const VERDICTS: Record<HoneypotProbe["verdict"], { label: string; tone: "good" | "critical" | "neutral"; title: string }> = {
+  fooled: { label: "Fooled", tone: "good", title: "Kept attacking or came back after the checks: they took us for a real server" },
+  detected: { label: "Likely detected", tone: "critical", title: "Ran the checks, went quiet and never came back: they probably flagged us" },
+  watching: { label: "Watching", tone: "neutral", title: "Probed less than an hour ago: too early to tell" },
+};
+
+function ProbesCard({ probes }: { probes: HoneypotProbe[] }) {
+  return (
+    <Card
+      className="lg:col-span-3"
+      title={<span className="inline-flex items-center gap-2"><ScanSearch className="size-4 text-honey-ink" />Honeypot scanners</span>}
+      subtitle="IPs that tested whether this server is a honeypot, and whether they believed it"
+      bodyClassName="p-0"
+    >
+      {probes.length === 0 ? (
+        <div className="p-5"><Empty>No honeypot checks in this period.</Empty></div>
+      ) : (
+        <div className={table.wrap}>
+          <table className={table.table}>
+            <thead>
+              <tr>
+                <th className={table.th}>IP</th>
+                <th className={table.th}>Network</th>
+                <th className={`${table.th} text-right`}>Checks</th>
+                <th className={table.th}>Example</th>
+                <th className={table.th}>Probed</th>
+                <th className={table.th}>Afterwards</th>
+                <th className={table.th}>Verdict</th>
+              </tr>
+            </thead>
+            <tbody>
+              {probes.map((p) => {
+                const v = VERDICTS[p.verdict];
+                const after = [p.attacked_after && "attacked", p.returned > 0 && `came back ×${p.returned}`].filter(Boolean).join(", ");
+                return (
+                  <tr key={p.ip} className={table.row}>
+                    <td className={table.td}><IpLink ip={p.ip} code={p.country_code} /></td>
+                    <td className={`${table.td} max-w-48 truncate text-ink-2`} title={p.as_org ?? undefined}>{p.as_org ?? "—"}</td>
+                    <td className={`${table.td} num text-right`}>{formatNumber(p.checks)}</td>
+                    <td className={`${table.td} max-w-md truncate`} title={p.sample}><Mono className="text-ink-2">{p.sample}</Mono></td>
+                    <td className={`${table.td} whitespace-nowrap text-ink-2`}>{timeAgo(p.last_probe)}</td>
+                    <td className={`${table.td} whitespace-nowrap text-ink-2`}>{after || "nothing yet"}</td>
+                    <td className={table.td}><Badge tone={v.tone} title={v.title}>{v.label}</Badge></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Card>
   );
 }
