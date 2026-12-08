@@ -9,19 +9,126 @@
   and every exploit request, with who sent it and where from.
 </p>
 
----
+<p align="center">
+  <a href="https://github.com/alexandru-rusuu/beeflag/actions/workflows/ci.yml"><img src="https://github.com/alexandru-rusuu/beeflag/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/python-3.11%2B-3776ab" alt="Python 3.11+">
+  <img src="https://img.shields.io/badge/license-MIT-f5b301" alt="MIT license">
+</p>
 
-> 🚧 **Work in progress.** See the [project plan](docs/PLAN.md) for the roadmap.
+![BeeFlag overview](docs/screenshots/overview.png)
 
 ## What it does
 
-- **SSH honeypot**: looks like a stock Ubuntu OpenSSH server, records every username and
-  password, lets weak logins "succeed", and runs a fake shell that records each command.
-- **HTTP honeypot**: serves bait pages (`/.env`, `/wp-login.php`, `/phpmyadmin/`, …) and
-  tags the exploit or scanner behind each request.
-- **Dashboard**: an attack map, timelines, top credentials and commands, session replay,
-  attacker profiles and a live log stream.
+- **SSH honeypot.** Looks like a stock Ubuntu OpenSSH server. Records every username,
+  password and public key, lets common weak logins "succeed", then answers with a fake
+  shell and records every command. Nothing is ever executed.
+- **HTTP honeypot.** Serves bait pages (`/.env`, `/.git/config`, `/wp-login.php`,
+  `/phpmyadmin/`, router admin pages, …) and tags the exploit or scanner behind each
+  request: Log4Shell, Shellshock, path traversal, PHP RCE, IoT exploits and more.
+- **Dashboard.** Attack map, timelines, weekly heatmap, top credentials and commands,
+  terminal replay of each SSH session, attacker profiles and a live log stream.
+- **Threat data.** Location and network for every IP (DB-IP Lite, no account needed),
+  malware URLs pulled out of commands, and a plain-text IP blocklist.
+
+| | |
+|---|---|
+| ![Live logs](docs/screenshots/live.png) | ![Session replay](docs/screenshots/session.png) |
+| ![Attacker profile](docs/screenshots/attacker.png) | ![HTTP requests](docs/screenshots/http.png) |
+
+> The screenshots show demo data from the built-in simulator: documentation IP ranges and
+> fictional network names, never real addresses.
+
+## Quick start (local, with demo data)
+
+**With Docker:**
+
+```bash
+git clone https://github.com/alexandru-rusuu/beeflag.git
+cd beeflag
+cp .env.example .env
+docker compose up -d --build
+docker compose exec api beeflag simulate --days 14   # optional: two weeks of demo attacks
+```
+
+Open <http://localhost:8000>. The honeypots listen on ports 2222 (SSH) and 8080 (HTTP):
+try `ssh -p 2222 root@localhost` with the password `123456`, then run a few commands and
+watch them appear in *Live logs*.
+
+**Without Docker** (Python 3.11+ and Node 22+):
+
+```bash
+python -m venv .venv
+source .venv/bin/activate            # Windows: .venv\Scripts\activate
+pip install -e "backend[api,dev]"
+(cd dashboard && npm ci && npm run build)
+
+beeflag simulate --days 14           # optional demo data
+beeflag api                          # dashboard on http://127.0.0.1:8000
+beeflag sensor                       # in a second terminal: SSH :2222, HTTP :8080
+```
+
+Remove the demo data at any time with `beeflag simulate --purge`; real data is kept.
+
+**Working on the dashboard:** keep `beeflag api` running and start Vite with
+`cd dashboard && npm run dev` (<http://localhost:5173>, API calls are proxied).
+
+## Collecting real attacks
+
+Put BeeFlag on a free cloud VM (Oracle Cloud Always Free, Azure for Students or the
+Google Cloud free tier). [docs/DEPLOY.md](docs/DEPLOY.md) walks through it step by step:
+moving your own SSH to another port, starting the containers on ports 22 and 80, blocking
+outbound traffic from the sensor, and opening the dashboard through an SSH tunnel.
+
+## Configuration
+
+Everything is set with environment variables (or `.env` with Docker Compose).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BEEFLAG_DATA_DIR` | `./data` | Database, SSH host keys and GeoIP files |
+| `BEEFLAG_SENSOR_NAME` | `beeflag-01` | Stored with every event |
+| `BEEFLAG_SSH_PORT` / `BEEFLAG_HTTP_PORT` | `2222` / `8080` | Honeypot ports |
+| `BEEFLAG_SSH_HOSTNAME` | `srv-prod-01` | Hostname in the fake shell |
+| `BEEFLAG_SSH_VERSION` | `OpenSSH_8.9p1 Ubuntu-3ubuntu0.10` | SSH banner |
+| `BEEFLAG_SSH_LOGIN_POLICY` | `weak` | `weak`: common weak passwords get in · `all` · `none` |
+| `BEEFLAG_HTTP_SERVER_HEADER` | `Apache/2.4.52 (Ubuntu)` | `Server` header of the HTTP honeypot |
+| `BEEFLAG_API_HOST` / `BEEFLAG_API_PORT` | `127.0.0.1` / `8000` | API and dashboard |
+| `BEEFLAG_DASHBOARD_USER` / `BEEFLAG_DASHBOARD_PASSWORD` | `admin` / empty | Optional basic auth for the dashboard |
+| `BEEFLAG_GEOIP_AUTO_UPDATE` | `1` | Download and refresh the DB-IP Lite databases |
+
+## How it works
+
+```
+attacker ─► SSH :22 / HTTP :80 ─► sensors ─► SQLite (WAL) ◄─ GeoIP enrichment
+                                                  │
+                                  FastAPI (REST + live stream) ─► dashboard
+```
+
+Python 3.12 (asyncssh, aiohttp, FastAPI), SQLite, React + TypeScript + Tailwind CSS, d3.
+The data model, the API and the safety design are in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); the roadmap is in [docs/PLAN.md](docs/PLAN.md).
+
+```
+backend/    Python package: sensors, storage, classification, GeoIP, API, simulator, tests
+dashboard/  React app (served by the API once built)
+docs/       plan, architecture, deployment guide, screenshots
+```
+
+## Safety
+
+BeeFlag is a **low-interaction** honeypot: the shell and the web pages are simulations.
+Commands are never executed, URLs are never fetched, and in Docker the sensor runs as a
+non-root user in a read-only container with no capabilities and (with the firewall rule
+from the deployment guide) no way to connect out. Run it only on infrastructure you own,
+and never open the malware URLs it collects on your own machine.
+
+## Credits
+
+IP geolocation by [DB-IP](https://db-ip.com), licensed under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Flags from
+[flag-icons](https://github.com/lipis/flag-icons), world map from
+[world-atlas](https://github.com/topojson/world-atlas) (Natural Earth).
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) © Alexandru Rusu

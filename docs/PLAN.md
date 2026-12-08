@@ -80,9 +80,9 @@ Each phase is one branch and one pull request.
 - [x] Attackers: every IP, with a profile page (geo, ASN, sessions, requests, timeline)
 
 ### Phase 4: packaging and CI, `chore/docker-ci`
-- [ ] Dockerfile and Compose file; hardened sensor container (non-root, read-only, no capabilities)
-- [ ] GitHub Actions: ruff, pytest, dashboard type-check and build
-- [ ] Free deployment guide: [DEPLOY.md](DEPLOY.md)
+- [x] Dockerfile and Compose file; hardened sensor container (non-root, read-only, no capabilities)
+- [x] GitHub Actions: ruff, pytest, dashboard type-check and build
+- [x] Free deployment guide: [DEPLOY.md](DEPLOY.md)
 
 ### Phase 5: go live
 - [ ] Create a free VM (Oracle Cloud Always Free, or Azure for Students)
