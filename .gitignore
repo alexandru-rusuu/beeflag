@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# Node
+node_modules/
+dashboard/dist/
+
+# BeeFlag runtime data (database, host keys, GeoIP files)
+data/
+*.db
+*.db-shm
+*.db-wal
+*.mmdb
+*.mmdb.gz
+
+# Environment
+.env
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
