@@ -23,7 +23,7 @@ from ..classify import classify_command, extract_urls
 from ..config import Settings
 from ..honeytokens import Honeytokens
 from ..store import Recorder
-from .fake_fs import DREAM, EVM_USERS, SOLANA_USERS, STEALTH, FakeFS
+from .fake_fs import DREAM, EVM_USERS, SERVICE_USERS, SOLANA_USERS, STEALTH, FakeFS
 from .fake_shell import FakeShell
 
 log = logging.getLogger("beeflag.ssh")
@@ -38,7 +38,7 @@ WEAK_USERS = {
     "root", "admin", "administrator", "user", "ubuntu", "test", "guest", "pi", "oracle",
     "support", "ftpuser", "git", "postgres", "mysql", "debian", "centos", "ec2-user", "dev",
     "deploy", "server", "default", "operator", "service", "sysadmin", "www", "web",
-} | SOLANA_USERS | EVM_USERS  # bots hunting blockchain nodes: let them in and watch
+} | SOLANA_USERS | EVM_USERS | SERVICE_USERS  # node and service accounts: let them in
 CRYPTO_USERS = SOLANA_USERS | EVM_USERS
 WEAK_PASSWORDS = {
     "123456", "1234", "12345", "12345678", "123456789", "1234567890", "password",
@@ -94,7 +94,9 @@ class LoginPolicy:
             return False
         if username in WEAK_USERS and password in CRYPTO_USERS:
             return True  # node bots cross names: solana/firedancer, ubuntu/shredstream
-        return username in WEAK_USERS and (password in WEAK_PASSWORDS or password == username)
+        # the default-password variants bots pair with a name: kafka, kafka123, erp@123, ...
+        variants = {username + s for s in ("", "1", "123", "@123", "1234", "2024", "2025", "!")}
+        return username in WEAK_USERS and (password in WEAK_PASSWORDS or password in variants)
 
 
 class SensorContext:
