@@ -110,8 +110,10 @@ def bait(method: str, path: str, tokens: Honeytokens | None = None,
                 "</body>", '<a href="/archive/" style="display:none">archive</a></body>'), {}
         return 200, html, _INDEX, {}
     if lower == "/robots.txt":
-        return 200, "text/plain", ("User-agent: *\nDisallow: /admin/\nDisallow: /backup/\n"
-                                   "Disallow: /archive/\nDisallow: /wp-admin/\n"), {}
+        rules = "User-agent: *\nDisallow: /admin/\nDisallow: /backup/\n"
+        if troll:  # the crawler traps only exist in troll mode
+            rules += "Disallow: /archive/\nDisallow: /wp-admin/\n"
+        return 200, "text/plain", rules, {}
     if re.search(r"/\.env(\.[\w-]+)?$", lower):
         return 200, "text/plain", tokens.env_file(), {}
     if lower.endswith("/.git/config"):
