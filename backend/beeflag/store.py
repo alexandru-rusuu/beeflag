@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS ssh_auth (
 );
 CREATE INDEX IF NOT EXISTS idx_ssh_auth_ts      ON ssh_auth(ts);
 CREATE INDEX IF NOT EXISTS idx_ssh_auth_session ON ssh_auth(session_id);
+CREATE INDEX IF NOT EXISTS idx_ssh_auth_ip      ON ssh_auth(src_ip);
 
 CREATE TABLE IF NOT EXISTS ssh_commands (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -96,6 +97,7 @@ CREATE TABLE IF NOT EXISTS ssh_commands (
 );
 CREATE INDEX IF NOT EXISTS idx_ssh_commands_ts      ON ssh_commands(ts);
 CREATE INDEX IF NOT EXISTS idx_ssh_commands_session ON ssh_commands(session_id);
+CREATE INDEX IF NOT EXISTS idx_ssh_commands_ip      ON ssh_commands(src_ip);
 
 CREATE TABLE IF NOT EXISTS downloads (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -106,6 +108,7 @@ CREATE TABLE IF NOT EXISTS downloads (
     command     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_downloads_ts ON downloads(ts);
+CREATE INDEX IF NOT EXISTS idx_downloads_ip ON downloads(src_ip);
 
 CREATE TABLE IF NOT EXISTS http_requests (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
