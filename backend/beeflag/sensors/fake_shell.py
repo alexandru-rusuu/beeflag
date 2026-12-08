@@ -976,8 +976,13 @@ class FakeShell:
 
     def _uptime(self, args: list[str], stdin: str) -> Result:
         now, days, minutes = self._uptime_parts()
-        if "-p" in args:
-            return f"up {days} days, {minutes // 60} hours, {minutes % 60} minutes\n", "", 0
+        if "-p" in args or "--pretty" in args:  # procps: "up 8 weeks, 2 days, 1 hour, 7 minutes"
+            parts = []
+            for value, unit in ((days // 7, "week"), (days % 7, "day"), (minutes // 60, "hour"),
+                                (minutes % 60, "minute")):
+                if value:
+                    parts.append(f"{value} {unit}{'' if value == 1 else 's'}")
+            return "up " + (", ".join(parts) or "0 minutes") + "\n", "", 0
         return (f" {now} up {days} days, {minutes // 60:>2}:{minutes % 60:02d},  1 user,  "
                 "load average: 0.08, 0.03, 0.01\n", "", 0)
 
@@ -1470,24 +1475,49 @@ class FakeShell:
         return "".join(self.fs.read(self._path(f)) or "" for f in files)
 
     def _grep(self, args: list[str], stdin: str) -> Result:
-        flags, rest = "", []
-        for arg in args:
-            if arg.startswith("-") and len(arg) > 1 and not rest:
-                flags += arg[1:]
-            else:
+        # GNU grep takes options anywhere: "grep VGA -c" works like "grep -c VGA"
+        flags, rest, patterns, i, only_args = "", [], [], 0, False
+        while i < len(args):
+            arg = args[i]
+            if only_args or arg == "-" or not arg.startswith("-"):
                 rest.append(arg)
-        if not rest:
-            return "", "Usage: grep [OPTION]... PATTERNS [FILE]...\n", 2
-        pattern, files = rest[0], rest[1:]
+            elif arg == "--":
+                only_args = True
+            elif arg in ("-e", "--regexp") and i + 1 < len(args):
+                patterns.append(args[i + 1])
+                i += 1
+            elif arg.startswith("--"):
+                flags += {"--count": "c", "--ignore-case": "i", "--invert-match": "v",
+                          "--quiet": "q", "--silent": "q", "--word-regexp": "w",
+                          "--only-matching": "o"}.get(arg, "")
+            else:
+                flags += arg[1:]
+            i += 1
+        if not patterns:
+            if not rest:
+                return "", "Usage: grep [OPTION]... PATTERNS [FILE]...\n", 2
+            patterns, rest = [rest[0]], rest[1:]
+        source = "|".join(f"(?:{p})" for p in patterns)
+        if "F" in flags:
+            source = "|".join(re.escape(p) for p in patterns)
+        if "w" in flags:
+            source = rf"\b(?:{source})\b"
+        case = re.I if "i" in flags else 0
         try:
-            regex = re.compile(pattern, re.I if "i" in flags else 0)
+            regex = re.compile(source, case)
         except re.error:
-            regex = re.compile(re.escape(pattern), re.I if "i" in flags else 0)
-        lines = self._input(files, stdin).splitlines()
+            regex = re.compile("|".join(re.escape(p) for p in patterns), case)
+        lines = self._input(rest, stdin).splitlines()
         matched = [ln for ln in lines if bool(regex.search(ln)) != ("v" in flags)]
+        status = 0 if matched else 1
+        if "q" in flags:
+            return "", "", status
         if "c" in flags:
-            return f"{len(matched)}\n", "", 0 if matched else 1
-        return "".join(ln + "\n" for ln in matched), "", 0 if matched else 1
+            return f"{len(matched)}\n", "", status
+        if "o" in flags and "v" not in flags:
+            return "".join(m.group(0) + "\n" for ln in matched for m in regex.finditer(ln)
+                           if m.group(0)), "", status
+        return "".join(ln + "\n" for ln in matched), "", status
 
     def _wc(self, args: list[str], stdin: str) -> Result:
         flags = "".join(a[1:] for a in args if a.startswith("-"))
@@ -1593,7 +1623,7 @@ class FakeShell:
         return run_awk(program, self._input(files, stdin), sep, assigns)
 
     def _cut(self, args: list[str], stdin: str) -> Result:
-        sep, fields, files = "\t", "1", []
+        sep, fields, files, chars, only_delimited = "\t", "1", [], None, False
         i = 0
         while i < len(args):
             arg = args[i]
@@ -1605,14 +1635,42 @@ class FakeShell:
                 fields, i = args[i + 1], i + 1
             elif arg.startswith("-f"):
                 fields = arg[2:]
+            elif arg == "-c" and i + 1 < len(args):
+                chars, i = args[i + 1], i + 1
+            elif arg.startswith("-c"):
+                chars = arg[2:]
+            elif arg == "-s":
+                only_delimited = True
             elif not arg.startswith("-"):
                 files.append(arg)
             i += 1
-        wanted = [int(f) for f in re.findall(r"\d+", fields)] or [1]
+
+        def picks(spec: str, size: int) -> list[int]:
+            """1-based positions from a list such as 1,3 or 2-4 or 5- or -2."""
+            chosen: set[int] = set()
+            for part in spec.split(","):
+                lo, dash, hi = part.partition("-")
+                if not dash:
+                    if lo.isdigit():
+                        chosen.add(int(lo))
+                    continue
+                start = int(lo) if lo.isdigit() else 1
+                stop = int(hi) if hi.isdigit() else size
+                chosen.update(range(start, min(stop, size) + 1))
+            return sorted(n for n in chosen if 0 < n <= size)
+
         out = []
         for line in self._input(files, stdin).splitlines():
-            cols = line.split(sep or "\t")
-            out.append(sep.join(cols[n - 1] for n in wanted if 0 < n <= len(cols)) + "\n")
+            if chars is not None:
+                out.append("".join(line[n - 1] for n in picks(chars, len(line))) + "\n")
+                continue
+            sep = sep or "\t"
+            if sep not in line:  # lines without the delimiter pass through, like GNU cut
+                if not only_delimited:
+                    out.append(line + "\n")
+                continue
+            cols = line.split(sep)
+            out.append(sep.join(cols[n - 1] for n in picks(fields, len(cols))) + "\n")
         return "".join(out), "", 0
 
     def _uniq(self, args: list[str], stdin: str) -> Result:
