@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import logging
+import random
 import re
 
 from aiohttp import web
 
 from ..classify import classify_http
 from ..config import Settings
+from ..honeytokens import Honeytokens
 from ..store import Recorder
 
 log = logging.getLogger("beeflag.http")
@@ -49,66 +53,93 @@ _NOT_FOUND = _PAGE.format(
     body="<h1>Not Found</h1><p>The requested URL was not found on this server.</p>",
 )
 
-# Clearly fake values: they exist only to see what scanners do with "leaked" secrets.
-_FAKE_ENV = """APP_NAME=Laravel
-APP_ENV=production
-APP_KEY=base64:YmVlZmxhZy1ob25leXBvdC1ub3QtYS1yZWFsLWtleQ==
-APP_DEBUG=false
-APP_URL=http://localhost
-
-DB_CONNECTION=mysql
-DB_HOST=127.0.0.1
-DB_PORT=3306
-DB_DATABASE=app_prod
-DB_USERNAME=app
-DB_PASSWORD=Pr0d-db-2024!
-
-MAIL_MAILER=smtp
-MAIL_HOST=smtp.mailgun.org
-MAIL_USERNAME=postmaster@mg.example.com
-MAIL_PASSWORD=0e3c9f1b2a7d4e5f6a7b8c9d0e1f2a3b
-
-AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE
-AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
-AWS_DEFAULT_REGION=us-east-1
-"""
-
-_FAKE_GIT_CONFIG = """[core]
-\trepositoryformatversion = 0
-\tfilemode = true
-\tbare = false
-\tlogallrefupdates = true
-[remote "origin"]
-\turl = https://git.example.com/web/site.git
-\tfetch = +refs/heads/*:refs/remotes/origin/*
-[branch "main"]
-\tremote = origin
-\tmerge = refs/heads/main
-"""
+_WORDS = [
+    "backup", "invoice", "report", "payroll", "archive", "export", "customer", "client",
+    "staging", "legacy", "migration", "internal", "finance", "private", "secret", "config",
+    "dump", "old", "new", "final",
+]
+_WP_MENU = ["Dashboard", "Posts", "Media", "Pages", "Comments", "Appearance", "Plugins",
+            "Users", "Tools", "Settings"]
 
 
-def bait(method: str, path: str) -> tuple[int, str, str, dict[str, str]]:
+def _seeded(path: str) -> random.Random:
+    return random.Random(hashlib.sha256(path.encode()).digest())
+
+
+def wp_admin_page(path: str) -> str:
+    """A fake WordPress admin that never ends: every page links to more pages."""
+    rng = _seeded(path)
+    menu = "".join(f'<li><a href="/wp-admin/{m.lower()}.php">{m}</a></li>' for m in _WP_MENU)
+    rows = "".join(
+        f'<tr><td><a href="/wp-admin/post.php?post={rng.randint(100, 99999)}&action=edit">'
+        f'{rng.choice(_WORDS).title()} {rng.choice(_WORDS)} {rng.randint(2019, 2026)}</a></td>'
+        f'<td>admin</td><td><a href="/wp-admin/{rng.choice(_WP_MENU).lower()}.php?paged='
+        f'{rng.randint(2, 400)}">Edit</a></td></tr>'
+        for _ in range(20)
+    )
+    upload = ('<h2>Upload Plugin</h2><form method="post" enctype="multipart/form-data" '
+              'action="/wp-admin/update.php?action=upload-plugin"><input type="file" '
+              'name="pluginzip"><button>Install Now</button></form>')
+    return _PAGE.format(
+        title="Dashboard ‹ Site — WordPress",
+        body=f"<ul>{menu}</ul><h1>{path.rsplit('/', 1)[-1] or 'Dashboard'}</h1>"
+        f"{upload if 'plugin' in path else ''}<table>{rows}</table>",
+    )
+
+
+def trap_page(path: str) -> str:
+    """Crawler trap: each page links to ten more pages that do not exist anywhere."""
+    rng = _seeded(path)
+    links = "".join(
+        f'<li><a href="/archive/{rng.getrandbits(48):012x}/">{rng.choice(_WORDS)}_'
+        f'{rng.choice(_WORDS)}_{rng.randint(1, 9999)}.zip</a></li>' for _ in range(10)
+    )
+    return _PAGE.format(title="Index of /archive", body=f"<h1>Index of {path}</h1><ul>{links}</ul>")
+
+
+def bait(method: str, path: str, tokens: Honeytokens | None = None,
+         troll: bool = False) -> tuple[int, str, str, dict[str, str]]:
     """Pick the response for a request: (status, content type, body, extra headers)."""
+    tokens = tokens or Honeytokens("AKIAEXAMPLE", "example", "https://git.example.com/x.git",
+                                   False)
     lower = path.lower()
     html = "text/html"
     if lower in {"/", "/index.html", "/index.php"}:
+        if troll:  # a link only bots follow
+            return 200, html, _INDEX.replace(
+                "</body>", '<a href="/archive/" style="display:none">archive</a></body>'), {}
         return 200, html, _INDEX, {}
     if lower == "/robots.txt":
-        return 200, "text/plain", "User-agent: *\nDisallow: /admin/\nDisallow: /backup/\n", {}
+        return 200, "text/plain", ("User-agent: *\nDisallow: /admin/\nDisallow: /backup/\n"
+                                   "Disallow: /archive/\nDisallow: /wp-admin/\n"), {}
     if re.search(r"/\.env(\.[\w-]+)?$", lower):
-        return 200, "text/plain", _FAKE_ENV, {}
+        return 200, "text/plain", tokens.env_file(), {}
     if lower.endswith("/.git/config"):
-        return 200, "text/plain", _FAKE_GIT_CONFIG, {}
+        return 200, "text/plain", tokens.git_config(), {}
+    if lower.endswith("/.aws/credentials"):
+        return 200, "text/plain", tokens.aws_credentials(), {}
     if lower.endswith("/.git/head"):
         return 200, "text/plain", "ref: refs/heads/main\n", {}
+    if troll and lower.startswith("/archive"):
+        return 200, html, trap_page(path), {}
     if lower.endswith("/wp-login.php"):
+        if method == "POST" and troll:  # any password works
+            return 302, html, "", {"Location": "/wp-admin/",
+                                   "Set-Cookie": "wordpress_logged_in_1=admin%7C1; Path=/"}
         if method == "POST":
             return 200, html, _LOGIN.replace("<h2>Log In</h2>",
                                              "<h2>Log In</h2><p><b>Error:</b> The password you "
                                              "entered is incorrect.</p>"), {}
         return 200, html, _LOGIN, {}
     if "/wp-admin" in lower:
-        return 302, html, "", {"Location": "/wp-login.php"}
+        if not troll:
+            return 302, html, "", {"Location": "/wp-login.php"}
+        if method == "POST" and "update.php" in lower:
+            return 200, html, _PAGE.format(
+                title="Installing Plugin", body="<p>Unpacking the package…</p><p>Installing the "
+                "plugin…</p><p>Plugin installed successfully.</p><a href=\"/wp-admin/plugins.php"
+                "?activate=true\">Activate Plugin</a>"), {}
+        return 200, html, wp_admin_page(path), {}
     if lower.endswith("/xmlrpc.php"):
         if method == "POST":
             return 200, "text/xml", ("<?xml version=\"1.0\"?><methodResponse><fault><value>"
@@ -135,6 +166,8 @@ def _headers(request: web.Request) -> dict[str, str]:
 
 def make_app(settings: Settings, recorder: Recorder) -> web.Application:
     store = recorder.store
+    tokens = Honeytokens.from_settings(settings)
+    trickle = asyncio.Semaphore(256)  # slow crawler-trap responses in flight
 
     async def handle(request: web.Request) -> web.StreamResponse:
         peer = request.transport.get_extra_info("peername") if request.transport else None
@@ -153,8 +186,10 @@ def make_app(settings: Settings, recorder: Recorder) -> web.Application:
         user_agent = request.headers.get("User-Agent")
         absolute = bool(request.message.url.is_absolute())
 
-        status, content_type, text, extra = bait(request.method, path)
+        status, content_type, text, extra = bait(request.method, path, tokens, settings.troll)
         tags = classify_http(request.method, path, query, body, user_agent, headers, absolute)
+        if tokens.contains(text) and "honeytoken" not in tags:
+            tags = [*tags, "honeytoken"]
         recorder.submit(
             store.record_http_request, settings.sensor_name, src_ip, src_port,
             method=request.method[:16], path=path[:2048], query=query[:4096],
@@ -164,6 +199,22 @@ def make_app(settings: Settings, recorder: Recorder) -> web.Application:
         )
         log.info("HTTP %s %s from %s -> %s %s", request.method, raw_target[:120], src_ip,
                  status, tags)
+        trap = settings.troll and path.lower().startswith("/archive") and not trickle.locked()
+        if trap:  # drip the page out a few bytes at a time
+            async with trickle:
+                response = web.StreamResponse(status=status, headers=extra)
+                response.content_type = content_type
+                response.headers["Server"] = settings.http_server_header
+                await response.prepare(request)
+                data = text.encode()
+                try:
+                    for i in range(0, len(data), 64):
+                        await response.write(data[i:i + 64])
+                        await asyncio.sleep(0.5)
+                    await response.write_eof()
+                except (ConnectionError, OSError):
+                    pass
+                return response
         response = web.Response(status=status, text=text, content_type=content_type)
         response.headers.update(extra)
         response.headers["Server"] = settings.http_server_header

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 import uuid
 from pathlib import Path
@@ -19,6 +20,7 @@ from asyncssh.mac import get_default_mac_algs
 
 from ..classify import classify_command, extract_urls
 from ..config import Settings
+from ..honeytokens import Honeytokens
 from ..store import Recorder
 from .fake_shell import FakeShell
 
@@ -75,6 +77,7 @@ class SensorContext:
         self.recorder = recorder
         self.store = recorder.store
         self.policy = LoginPolicy(settings.ssh_login_policy)
+        self.honeytokens = Honeytokens.from_settings(settings)
 
 
 class HoneypotServer(asyncssh.SSHServer):
@@ -179,9 +182,23 @@ def _record_command(server: HoneypotServer, command: str, output: str, mode: str
     )
 
 
+MAX_TROLL_PAUSE = 20.0  # seconds; bots give up on slower commands and we lose the data
+
+
+async def _troll_pause(shell: FakeShell) -> None:
+    """Troll mode: every answer takes a while, downloads and "rm -rf /" much longer."""
+    if not shell.troll:
+        return
+    delay = random.uniform(0.4, 1.8) + shell.pending_delay
+    shell.pending_delay = 0.0
+    await asyncio.sleep(min(delay, MAX_TROLL_PAUSE))
+
+
 async def handle_process(process: asyncssh.SSHServerProcess) -> None:
     server: HoneypotServer = process.get_extra_info("beeflag_server")
-    shell = FakeShell(server.ctx.settings.ssh_hostname, server.username, server.src_ip)
+    settings = server.ctx.settings
+    shell = FakeShell(settings.ssh_hostname, server.username, server.src_ip,
+                      honeytokens=server.ctx.honeytokens, troll=settings.troll)
 
     if process.subsystem:  # sftp and friends are not offered
         process.exit(1)
@@ -191,12 +208,16 @@ async def handle_process(process: asyncssh.SSHServerProcess) -> None:
         command = process.command[:MAX_LINE]
         output, status = shell.run(command)
         _record_command(server, command, output, "exec")
+        await _troll_pause(shell)
         process.stdout.write(output)
         process.exit(status)
         return
 
     started = time.monotonic()
-    process.stdout.write(shell.motd() + "\n")
+    motd = shell.motd()
+    if settings.troll and settings.ssh_motd_banner:
+        motd += f"\n  {settings.ssh_motd_banner}\n"
+    process.stdout.write(motd + "\n")
     commands = 0
     while not shell.exited and commands < MAX_COMMANDS:
         process.stdout.write(shell.prompt)
@@ -220,6 +241,7 @@ async def handle_process(process: asyncssh.SSHServerProcess) -> None:
         output, _ = shell.run(command)
         commands += 1
         _record_command(server, command, output, "shell")
+        await _troll_pause(shell)
         if output:
             process.stdout.write(output)
     if shell.exited:

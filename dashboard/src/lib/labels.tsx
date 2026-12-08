@@ -1,5 +1,5 @@
 import {
-  Bug, Fingerprint, Globe, KeyRound, Plug, Route, SquareTerminal, Unplug,
+  Bug, Fingerprint, Globe, Hourglass, KeyRound, Plug, Route, SquareTerminal, Unplug,
   type LucideIcon,
 } from "lucide-react";
 import type { EventRow } from "./types";
@@ -13,6 +13,7 @@ export const EVENT_TYPES: Record<string, { label: string; icon: LucideIcon; tone
   "ssh.command": { label: "Command", icon: SquareTerminal, tone: "honey" },
   "ssh.download": { label: "Download", icon: Bug, tone: "critical" },
   "ssh.tunnel": { label: "Tunnel", icon: Route, tone: "serious" },
+  "ssh.tarpit": { label: "Tarpit", icon: Hourglass, tone: "serious" },
   "ssh.disconnect": { label: "Disconnect", icon: Unplug, tone: "neutral" },
   "http.request": { label: "HTTP", icon: Globe, tone: "info" },
 };

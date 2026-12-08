@@ -95,7 +95,7 @@ async def test_http_serves_bait_and_records(settings, store, recorder):
     assert [(r["method"], r["path"], r["status"]) for r in rows] == [
         ("GET", "/.env", 200), ("POST", "/wp-login.php", 200), ("GET", "/nothing", 404),
     ]
-    assert json.loads(rows[0]["tags"]) == ["env-file", "scanner"]
+    assert json.loads(rows[0]["tags"]) == ["env-file", "scanner", "honeytoken"]
     assert "pwd=admin" in rows[1]["body"]
     events = store.conn.execute("SELECT COUNT(*) FROM events WHERE type = 'http.request'")
     assert events.fetchone()[0] == 3

@@ -369,6 +369,21 @@ class Store:
                 data={"duration": round(duration, 3)},
             )
 
+    def record_ssh_tarpit(
+        self, sensor: str, src_ip: str, src_port: int | None,
+        *, duration: float, lines: int, ts: float | None = None,
+    ) -> None:
+        ts = _ts(ts)
+        minutes = duration / 60
+        held = f"{minutes / 60:.1f} h" if minutes >= 60 else f"{minutes:.1f} min"
+        with self._lock, self.conn:
+            self._event(
+                self.conn.cursor(), ts=ts, sensor=sensor, protocol="ssh", type_="ssh.tarpit",
+                src_ip=src_ip, src_port=src_port, session_id=None,
+                message=f"stuck in the tarpit for {held} ({lines} fake banner lines)",
+                data={"duration": round(duration, 1), "lines": lines},
+            )
+
     # -- HTTP ------------------------------------------------------------------------------
 
     def record_http_request(

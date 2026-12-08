@@ -37,9 +37,9 @@ def test_echo_escapes_used_by_bots():
 
 def test_cpu_core_count_pipeline():
     shell = FakeShell()
-    assert run(shell, "cat /proc/cpuinfo | grep name | wc -l") == "2\n"
+    assert run(shell, "cat /proc/cpuinfo | grep name | wc -l") == "128\n"
     model = run(shell, "cat /proc/cpuinfo | grep name | head -n 1 | awk '{print $4,$5,$6}'")
-    assert model == "Intel(R) Xeon(R) CPU\n"
+    assert model == "AMD EPYC 7543\n"
 
 
 def test_unknown_command():
