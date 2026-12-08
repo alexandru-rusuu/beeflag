@@ -139,12 +139,12 @@ function ProbesCard({ probes }: { probes: HoneypotProbe[] }) {
             <thead>
               <tr>
                 <th className={table.th}>IP</th>
+                <th className={table.th}>Verdict</th>
                 <th className={table.th}>Network</th>
                 <th className={`${table.th} text-right`}>Checks</th>
-                <th className={table.th}>Example</th>
                 <th className={table.th}>Probed</th>
                 <th className={table.th}>Afterwards</th>
-                <th className={table.th}>Verdict</th>
+                <th className={table.th}>Example</th>
               </tr>
             </thead>
             <tbody>
@@ -154,12 +154,12 @@ function ProbesCard({ probes }: { probes: HoneypotProbe[] }) {
                 return (
                   <tr key={p.ip} className={table.row}>
                     <td className={table.td}><IpLink ip={p.ip} code={p.country_code} /></td>
+                    <td className={table.td}><Badge tone={v.tone} title={v.title}>{v.label}</Badge></td>
                     <td className={`${table.td} max-w-48 truncate text-ink-2`} title={p.as_org ?? undefined}>{p.as_org ?? "—"}</td>
                     <td className={`${table.td} num text-right`}>{formatNumber(p.checks)}</td>
-                    <td className={`${table.td} max-w-md truncate`} title={p.sample}><Mono className="text-ink-2">{p.sample}</Mono></td>
                     <td className={`${table.td} whitespace-nowrap text-ink-2`}>{timeAgo(p.last_probe)}</td>
                     <td className={`${table.td} whitespace-nowrap text-ink-2`}>{after || "nothing yet"}</td>
-                    <td className={table.td}><Badge tone={v.tone} title={v.title}>{v.label}</Badge></td>
+                    <td className={`${table.td} max-w-xs truncate`} title={p.sample}><Mono className="text-ink-2">{p.sample}</Mono></td>
                   </tr>
                 );
               })}
