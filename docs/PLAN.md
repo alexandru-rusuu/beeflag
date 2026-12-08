@@ -73,11 +73,11 @@ Each phase is one branch and one pull request.
 - [x] Plain-text blocklist export
 
 ### Phase 3: dashboard, `feat/dashboard`
-- [ ] Overview: KPIs, attack timeline, world map, top countries, credentials, weekly heatmap
-- [ ] Live logs: streaming log with filters, pause, and a detail drawer for each event
-- [ ] SSH sessions: list, plus a detail page with a terminal replay of the session
-- [ ] Credentials, commands, HTTP requests and downloaded URLs
-- [ ] Attackers: every IP, with a profile page (geo, ASN, sessions, requests, timeline)
+- [x] Overview: KPIs, attack timeline, world map, top countries, credentials, weekly heatmap
+- [x] Live logs: streaming log with filters, pause, and a detail drawer for each event
+- [x] SSH sessions: list, plus a detail page with a terminal replay of the session
+- [x] Credentials, commands, HTTP requests and downloaded URLs
+- [x] Attackers: every IP, with a profile page (geo, ASN, sessions, requests, timeline)
 
 ### Phase 4: packaging and CI, `chore/docker-ci`
 - [ ] Dockerfile and Compose file; hardened sensor container (non-root, read-only, no capabilities)

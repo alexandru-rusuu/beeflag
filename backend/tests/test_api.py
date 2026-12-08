@@ -78,6 +78,8 @@ def test_http_requests_ips_and_events(client):
     assert top["events"] >= ips["items"][-1]["events"]
     profile = client.get(f"/api/ips/{top['ip']}").json()
     assert profile["activity"] and profile["event_types"]
+    assert profile["ssh_sessions"] >= len(profile["sessions"])
+    assert 0 <= profile["logged_in_sessions"] <= profile["ssh_sessions"]
 
     events = client.get("/api/events", params={"limit": 50, "type": "ssh.auth"}).json()
     assert len(events["items"]) == 50 and events["next_before_id"]

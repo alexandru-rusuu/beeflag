@@ -368,6 +368,11 @@ def ip_detail(conn: sqlite3.Connection, ip: str) -> dict[str, Any] | None:
     detail["event_types"] = _rows(conn.execute(
         "SELECT type AS value, COUNT(*) AS count FROM events WHERE src_ip = ?"
         " GROUP BY type ORDER BY count DESC", (ip,)))
+    totals = conn.execute(
+        "SELECT COUNT(*) AS n, COALESCE(SUM(login_success), 0) AS ok FROM ssh_sessions"
+        " WHERE src_ip = ?", (ip,)).fetchone()
+    detail["ssh_sessions"] = totals["n"]
+    detail["logged_in_sessions"] = totals["ok"]
     detail["sessions"] = _rows(conn.execute(
         "SELECT * FROM ssh_sessions WHERE src_ip = ? ORDER BY started_at DESC LIMIT 100",
         (ip,)))
