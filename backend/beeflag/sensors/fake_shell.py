@@ -16,7 +16,21 @@ import shlex
 import time
 from collections.abc import Callable
 
-from .fake_fs import ARCH, CPU_CORES, CPU_MODEL, KERNEL_RELEASE, KERNEL_VERSION, FakeFS
+from ..honeytokens import Honeytokens
+from .fake_fs import (
+    ARCH,
+    CPU_CORES,
+    CPU_CORES_PER_SOCKET,
+    CPU_MODEL,
+    CPU_SOCKETS,
+    CPU_THREADS_PER_CORE,
+    GPU_COUNT,
+    GPU_MODEL,
+    KERNEL_RELEASE,
+    KERNEL_VERSION,
+    MEM_TOTAL_KB,
+    FakeFS,
+)
 
 Result = tuple[str, str, int]  # stdout, stderr, exit status
 
@@ -27,6 +41,19 @@ _SIMPLE_ESCAPES = {
 }
 _VAR = re.compile(r"\$\{(\w+)\}|\$(\w+|\?|\$)")
 _SUBST = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
+_MINER = re.compile(
+    r"xmrig|xmr-?stak|minerd|cpuminer|nbminer|t-rex|lolminer|kdevtmpfsi|kinsing|c3pool|"
+    r"moneroocean|nicehash|stratum\+(tcp|ssl)|--donate-level|\bminer\b|\.miner|\bmine\b",
+    re.I,
+)
+_WIPE_TARGETS = {"/", "/*", "/.", "/..", "/bin", "/etc", "/usr", "/var", "/home", "/root", "/boot"}
+
+
+def _duration(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    minutes, secs = divmod(int(seconds), 60)
+    return f"{minutes}m {secs}s"
 
 
 def unescape(text: str) -> str:
@@ -133,12 +160,17 @@ class FakeShell:
     MAX_DEPTH = 4
 
     def __init__(self, hostname: str = "srv-prod-01", username: str = "root",
-                 client_ip: str = "10.0.0.2"):
+                 client_ip: str = "10.0.0.2", *, honeytokens: Honeytokens | None = None,
+                 troll: bool = False):
         self.hostname = hostname
         self.username = username
         self.client_ip = client_ip
         self.home = "/root" if username == "root" else f"/home/{username}"
-        self.fs = FakeFS(hostname, username)
+        self.fs = FakeFS(hostname, username, honeytokens)
+        self.troll = troll
+        #: extra seconds the SSH server should wait before showing the last output
+        #: (troll mode: downloads crawl, "rm -rf /" takes its time)
+        self.pending_delay = 0.0
         if not self.fs.is_dir(self.home):
             self.fs.mkdir(self.home, parents=True)
         self.cwd = self.home
@@ -181,9 +213,9 @@ class FakeShell:
             " * Management:     https://landscape.canonical.com\n"
             " * Support:        https://ubuntu.com/pro\n\n"
             f"  System information as of {now}\n\n"
-            "  System load:  0.08               Processes:             112\n"
+            "  System load:  0.08               Processes:             1043\n"
             "  Usage of /:   23.4% of 38.58GB   Users logged in:       0\n"
-            "  Memory usage: 11%                IPv4 address for eth0: 10.0.0.12\n"
+            "  Memory usage: 2%                 IPv4 address for eth0: 10.0.0.12\n"
             "  Swap usage:   0%\n\n"
             f"Last login: {last} from 10.0.0.2\n"
         )
@@ -263,7 +295,7 @@ class FakeShell:
         program = name.rsplit("/", 1)[-1]
         handler = self.commands.get(program)
         if handler is None:
-            out, err, status = self._run_unknown(name)
+            out, err, status = self._run_unknown(name, args[1:])
         else:
             try:
                 out, err, status = handler(args[1:], stdin)
@@ -320,7 +352,10 @@ class FakeShell:
     def _path(self, path: str) -> str:
         return FakeFS.resolve(self.cwd, path, self.home)
 
-    def _run_unknown(self, name: str) -> Result:
+    def _run_unknown(self, name: str, args: list[str] | None = None) -> Result:
+        args = args or []
+        if self.troll and _MINER.search(" ".join([name, *args])):
+            return self._fake_miner(name, args)
         if "/" in name:
             path = self._path(name)
             if self.fs.is_file(path):
@@ -428,14 +463,12 @@ class FakeShell:
             "logout": self._exit,
             "locale": lambda a, s: ("LANG=C.UTF-8\nLC_ALL=\n", "", 0),
             "arch": lambda a, s: (ARCH + "\n", "", 0),
-            "lspci": lambda a, s: ("00:00.0 Host bridge: Intel Corporation 440FX - 82441FX "
-                                   "PMC [Natoma] (rev 02)\n00:02.0 VGA compatible controller: "
-                                   "Cirrus Logic GD 5446\n00:03.0 Ethernet controller: Red Hat"
-                                   ", Inc. Virtio network device\n", "", 0),
+            "lspci": self._lspci,
+            "nvidia-smi": self._nvidia_smi,
             "dmidecode": lambda a, s: ("# dmidecode 3.3\n", "", 0),
-            "lsblk": lambda a, s: ("NAME   MAJ:MIN RM  SIZE RO TYPE MOUNTPOINTS\nsda      "
-                                   "8:0    0 38.6G  0 disk \n└─sda1   8:1    0 38.5G  0 part "
-                                   "/\n", "", 0),
+            "lsblk": lambda a, s: ("NAME    MAJ:MIN RM  SIZE RO TYPE MOUNTPOINTS\nsda       "
+                                   "8:0    0 38.6G  0 disk \n└─sda1    8:1    0 38.5G  0 part "
+                                   "/\nnvme1n1 259:0    0  3.5T  0 disk /data\n", "", 0),
         })
         return table
 
@@ -580,23 +613,24 @@ class FakeShell:
     def _free(self, args: list[str], stdin: str) -> Result:
         header = ("               total        used        free      shared  buff/cache"
                   "   available\n")
+        total = MEM_TOTAL_KB
+        used, cache = 5_884_084, 3_940_200
+        free = total - used - cache
+        avail = total - used
         if "-h" in args:
-            return (header + "Mem:           3.8Gi       412Mi       2.8Gi       1.0Mi       628Mi"
-                    "       3.2Gi\nSwap:             0B          0B          0B\n", "", 0)
-        if "-g" in args:
-            return header + "Mem:               3           0           2           0           0"\
-                "           3\nSwap:              0           0           0\n", "", 0
-        if "-m" in args:
-            return header + "Mem:            3911         412        2870           1         628"\
-                "        3263\nSwap:              0           0           0\n", "", 0
-        return header + "Mem:         4005096      421888     2939112        1100      643096"\
-            "     3341544\nSwap:              0           0           0\n", "", 0
+            return (header + "Mem:           503Gi       5.6Gi       494Gi       4.0Mi       3.8Gi"
+                    "       498Gi\nSwap:             0B          0B          0B\n", "", 0)
+        div = 1024 * 1024 if "-g" in args else 1024 if "-m" in args else 1
+        row = [n // div for n in (total, used, free, 4096, cache, avail)]
+        return (header + "Mem:   " + "".join(f"{n:>12}" for n in row)
+                + "\nSwap:  " + "".join(f"{0:>12}" for _ in range(3)) + "\n", "", 0)
 
     def _df(self, args: list[str], stdin: str) -> Result:
         return ("Filesystem      Size  Used Avail Use% Mounted on\n"
                 "tmpfs           392M  1.1M  391M   1% /run\n"
                 "/dev/sda1        39G  9.1G   30G  24% /\n"
-                "tmpfs           2.0G     0  2.0G   0% /dev/shm\n"
+                "tmpfs           252G     0  252G   0% /dev/shm\n"
+                "/dev/nvme1n1    3.5T   41G  3.5T   2% /data\n"
                 "tmpfs           5.0M     0  5.0M   0% /run/lock\n"
                 "/dev/sda15      105M  6.1M   99M   6% /boot/efi\n", "", 0)
 
@@ -606,11 +640,11 @@ class FakeShell:
                 "  Byte Order:            Little Endian\n"
                 f"CPU(s):                  {CPU_CORES}\n"
                 f"  On-line CPU(s) list:   0-{CPU_CORES - 1}\n"
-                "Vendor ID:               GenuineIntel\n"
+                "Vendor ID:               AuthenticAMD\n"
                 f"  Model name:            {CPU_MODEL}\n"
-                "    Thread(s) per core:  1\n"
-                f"    Core(s) per socket:  {CPU_CORES}\n"
-                "    Socket(s):           1\n"
+                f"    Thread(s) per core:  {CPU_THREADS_PER_CORE}\n"
+                f"    Core(s) per socket:  {CPU_CORES_PER_SOCKET}\n"
+                f"    Socket(s):           {CPU_SOCKETS}\n"
                 "Virtualization features:\n  Hypervisor vendor:     KVM\n"
                 "  Virtualization type:   full\n", "", 0)
 
@@ -658,10 +692,13 @@ class FakeShell:
         now, days, minutes = self._uptime_parts()
         return (f"top - {now} up {days} days, {minutes // 60}:{minutes % 60:02d},  1 user,  "
                 "load average: 0.08, 0.03, 0.01\n"
-                "Tasks: 112 total,   1 running, 111 sleeping,   0 stopped,   0 zombie\n"
+                "Tasks: 1043 total,   1 running, 1042 sleeping,   0 stopped,   0 zombie\n"
                 "%Cpu(s):  0.3 us,  0.2 sy,  0.0 ni, 99.5 id,  0.0 wa,  0.0 hi,  0.0 si\n"
-                "MiB Mem :   3911.2 total,   2870.2 free,    412.0 used,    628.0 buff/cache\n"
-                "MiB Swap:      0.0 total,      0.0 free,      0.0 used.   3263.1 avail Mem\n",
+                f"MiB Mem : {MEM_TOTAL_KB / 1024:9.1f} total, "
+                f"{MEM_TOTAL_KB / 1024 - 9594.0:9.1f} free,"
+                "   5746.2 used,   3847.8 buff/cache\n"
+                f"MiB Swap:      0.0 total,      0.0 free,      0.0 used. "
+                f"{MEM_TOTAL_KB / 1024 - 5746.2:9.1f} avail Mem\n",
                 "", 0)
 
     def _history(self, args: list[str], stdin: str) -> Result:
@@ -709,10 +746,28 @@ class FakeShell:
         return "", "", 0
 
     def _rm(self, args: list[str], stdin: str) -> Result:
-        flags = "".join(a[1:] for a in args if a.startswith("-"))
-        for raw in (a for a in args if not a.startswith("-")):
-            self.fs.remove(self._path(raw), recursive="r" in flags or "R" in flags)
+        flags = "".join(a[1:] for a in args if a.startswith("-") and not a.startswith("--"))
+        recursive = "r" in flags or "R" in flags or "--recursive" in args
+        targets = [a for a in args if not a.startswith("-")]
+        if recursive and any(t in _WIPE_TARGETS for t in targets):
+            if "/" in targets and "--no-preserve-root" not in args:
+                return ("", "rm: it is dangerous to operate recursively on '/'\n"
+                        "rm: use --no-preserve-root to override this failsafe\n", 1)
+            return self._fake_wipe()
+        for raw in targets:
+            self.fs.remove(self._path(raw), recursive=recursive)
         return "", "", 0
+
+    def _fake_wipe(self) -> Result:
+        """Pretend to wipe the disk. Nothing is removed: the next "ls" finds it all there."""
+        self.pending_delay += random.uniform(4, 9) if self.troll else 0
+        busy = ["/proc/1/fd", "/proc/1/map_files", "/proc/sys/kernel", "/sys/fs/cgroup",
+                "/sys/kernel/security", "/dev/pts/0", "/run/user/0", "/boot/efi"]
+        err = "".join(
+            f"rm: cannot remove '{p}': {'Device or resource busy' if p.startswith(('/dev', '/run', '/boot')) else 'Operation not permitted'}\n"  # noqa: E501
+            for p in busy
+        )
+        return "", err, 1
 
     def _mv(self, args: list[str], stdin: str) -> Result:
         return self._copy(args, move=True)
@@ -763,6 +818,10 @@ class FakeShell:
         err = []
         for url in urls:
             name, size = self._save_download(url, target)
+            speed = random.uniform(0.9, 3.5) if self.troll else 2130.0  # KB/s
+            seconds = size / 1024 / speed
+            if self.troll:
+                self.pending_delay += min(12.0, 2.0 + seconds / 60)
             if quiet:
                 continue
             host = url.split("://", 1)[-1].split("/", 1)[0]
@@ -772,8 +831,8 @@ class FakeShell:
                 "HTTP request sent, awaiting response... 200 OK\n"
                 f"Length: {size} ({size / 1024:.1f}K) [application/octet-stream]\n"
                 f"Saving to: ‘{name}’\n\n{name:<20}100%[===================>]  "
-                f"{size / 1024:6.2f}K  --.-KB/s    in 0.02s\n\n"
-                f"{stamp} (2.13 MB/s) - ‘{name}’ saved [{size}/{size}]\n\n"
+                f"{size / 1024:6.2f}K  {speed:5.2f}KB/s    in {_duration(seconds)}\n\n"
+                f"{stamp} ({speed:.2f} KB/s) - ‘{name}’ saved [{size}/{size}]\n\n"
             )
         return "", "".join(err), 0
 
@@ -1034,6 +1093,69 @@ class FakeShell:
                     "Reading state information... Done\n",
                     f"E: Unable to locate package {packages[0]}\n", 100)
         return "Reading package lists... Done\n", "", 0
+
+    def _lspci(self, args: list[str], stdin: str) -> Result:
+        gpus = "".join(
+            f"{0x41 + i * 0x20:02x}:00.0 3D controller: NVIDIA Corporation GA100 "
+            "[A100 SXM4 80GB] (rev a1)\n" for i in range(GPU_COUNT)
+        )
+        return ("00:00.0 Host bridge: Intel Corporation 440FX - 82441FX PMC [Natoma] (rev 02)\n"
+                "00:02.0 VGA compatible controller: Cirrus Logic GD 5446\n"
+                "00:03.0 Ethernet controller: Red Hat, Inc. Virtio network device\n"
+                "00:04.0 Non-Volatile memory controller: Amazon.com, Inc. NVMe SSD Controller\n"
+                + gpus, "", 0)
+
+    def _nvidia_smi(self, args: list[str], stdin: str) -> Result:
+        if "-L" in args:
+            return "".join(f"GPU {i}: {GPU_MODEL} (UUID: GPU-{hashlib.md5(str(i).encode()).hexdigest()[:8]}-7c1e-4f2a-9b1d-{i:012d})\n"  # noqa: E501
+                           for i in range(GPU_COUNT)), "", 0
+        rows = "".join(
+            f"|   {i}  {'NVIDIA A100-SXM...':<20} On   | 00000000:{0x41 + i * 0x20:02X}:00.0 Off |"
+            "                    0 |\n"
+            f"| N/A   {31 + i}C    P0    {58 + i}W / 400W |      4MiB / 81920MiB |      0%      Default |\n"  # noqa: E501
+            "+-------------------------------+----------------------+----------------------+\n"
+            for i in range(GPU_COUNT)
+        )
+        stamp = time.strftime("%a %b %e %H:%M:%S %Y", time.gmtime())
+        return (f"{stamp}\n"
+                "+-----------------------------------------------------------------------------+\n"
+                "| NVIDIA-SMI 535.129.03   Driver Version: 535.129.03   CUDA Version: 12.2     |\n"
+                "|-------------------------------+----------------------+----------------------+\n"
+                "| GPU  Name        Persistence-M| Bus-Id        Disp.A | Volatile Uncorr. ECC |\n"
+                "| Fan  Temp  Perf  Pwr:Usage/Cap|         Memory-Usage | GPU-Util  Compute M. |\n"
+                "|===============================+======================+======================|\n"
+                + rows + "\nNo running processes found\n", "", 0)
+
+    def _fake_miner(self, name: str, args: list[str]) -> Result:
+        """XMRig, as it looks on a 128-core box that somehow mines at 0.3 H/s."""
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+        pool = next((a.split("://")[-1] for a in args if "://" in a or ":" in a and "." in a),
+                    "pool.supportxmr.com:443")
+        self.pending_delay += random.uniform(3, 6)
+        rates = [f"{random.uniform(0.1, 0.6):.1f}" for _ in range(3)]
+        return (
+            f" * ABOUT        XMRig/6.21.0 gcc/9.4.0\n"
+            f" * LIBS         libuv/1.44.2 OpenSSL/3.0.2 hwloc/2.9.0\n"
+            f" * HUGE PAGES   supported\n"
+            f" * 1GB PAGES    disabled\n"
+            f" * CPU          {CPU_MODEL} ({CPU_SOCKETS}) 64-bit AES\n"
+            f"                L2:32.0 MB L3:512.0 MB {CPU_CORES // 2}C/{CPU_CORES}T NUMA:2\n"
+            f" * MEMORY       5.6/503.8 GB (1%)\n"
+            f" * DONATE       1%\n"
+            f" * POOL #1      {pool} algo auto\n"
+            f" * CUDA         disabled\n"
+            f"[{stamp}.104]  net      use pool {pool}\n"
+            f"[{stamp}.311]  net      new job from {pool} diff 120001 algo rx/0 height 3089412\n"
+            f"[{stamp}.312]  randomx  init dataset algo rx/0 (128 threads) seed 4f1a9c...\n"
+            f"[{stamp}.317]  randomx  allocated 2336 MB (2080+256) huge pages 0% 0/1168 +JIT\n"
+            f"[{stamp}.318]  cpu      use profile  rx  (128 threads) scratchpad 2048 KB\n"
+            f"[{stamp}.902]  cpu      READY threads 128/128 (128) huge pages 0% 0/128\n"
+            f"[{stamp}.903]  miner    speed 10s/60s/15m {rates[0]} {rates[1]} n/a H/s "
+            f"max {rates[2]} H/s\n"
+            f"[{stamp}.904]  cpu      thermal throttling detected, reducing to 1 thread\n"
+            f"[{stamp}.905]  miner    speed 10s/60s/15m 0.0 0.0 n/a H/s max 0.1 H/s\n",
+            "", 0,
+        )
 
     def _ping(self, args: list[str], stdin: str) -> Result:
         host = next((a for a in reversed(args) if not a.startswith("-")), "")

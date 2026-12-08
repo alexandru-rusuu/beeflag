@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import posixpath
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..honeytokens import Honeytokens
 
 KERNEL_RELEASE = "5.15.0-91-generic"
 KERNEL_VERSION = "#101-Ubuntu SMP Tue Nov 14 13:30:08 UTC 2023"
 ARCH = "x86_64"
-CPU_MODEL = "Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz"
-CPU_CORES = 2
+# The "dream machine": a box any cryptominer would love. 2 sockets x 32 cores x 2 threads.
+CPU_MODEL = "AMD EPYC 7543 32-Core Processor"
+CPU_SOCKETS = 2
+CPU_CORES_PER_SOCKET = 32
+CPU_THREADS_PER_CORE = 2
+CPU_CORES = CPU_SOCKETS * CPU_CORES_PER_SOCKET * CPU_THREADS_PER_CORE  # 128
+MEM_TOTAL_KB = 528_279_552  # 503.8 GiB: what "512 GB" looks like after the kernel's share
+GPU_MODEL = "NVIDIA A100-SXM4-80GB"
+GPU_COUNT = 4
 
 BASE_DIRS = {
     "/", "/bin", "/boot", "/dev", "/dev/shm", "/etc", "/etc/ssh", "/etc/cron.d", "/home",
@@ -16,38 +27,49 @@ BASE_DIRS = {
     "/root/.cache", "/run", "/sbin", "/snap", "/srv", "/sys", "/tmp", "/usr", "/usr/bin",
     "/usr/lib", "/usr/local", "/usr/local/bin", "/usr/sbin", "/usr/share", "/var",
     "/var/backups", "/var/cache", "/var/lib", "/var/log", "/var/mail", "/var/run",
-    "/var/spool", "/var/tmp", "/var/www", "/var/www/html",
+    "/var/spool", "/var/tmp", "/var/www", "/var/www/html", "/data",
 }
 
 
 def _cpuinfo() -> str:
     blocks = []
+    per_socket = CPU_CORES // CPU_SOCKETS
     for n in range(CPU_CORES):
+        socket, core = n // per_socket, (n % per_socket) // CPU_THREADS_PER_CORE
         blocks.append(
             f"processor\t: {n}\n"
-            "vendor_id\t: GenuineIntel\n"
-            "cpu family\t: 6\n"
-            "model\t\t: 79\n"
+            "vendor_id\t: AuthenticAMD\n"
+            "cpu family\t: 25\n"
+            "model\t\t: 1\n"
             f"model name\t: {CPU_MODEL}\n"
             "stepping\t: 1\n"
-            "microcode\t: 0xb000040\n"
-            "cpu MHz\t\t: 2399.998\n"
-            "cache size\t: 35840 KB\n"
-            f"physical id\t: 0\nsiblings\t: {CPU_CORES}\ncore id\t\t: {n}\n"
-            f"cpu cores\t: {CPU_CORES}\n"
+            "cpu MHz\t\t: 2794.748\n"
+            "cache size\t: 512 KB\n"
+            f"physical id\t: {socket}\nsiblings\t: {per_socket}\ncore id\t\t: {core}\n"
+            f"cpu cores\t: {CPU_CORES_PER_SOCKET}\n"
             "flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat "
-            "pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc "
-            "rep_good nopl xtopology cpuid pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 "
-            "x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm "
-            "3dnowprefetch fsgsbase bmi1 hle avx2 smep bmi2 erms invpcid rtm rdseed adx smap "
-            "xsaveopt arat\n"
-            "bogomips\t: 4799.99\n"
-            "address sizes\t: 46 bits physical, 48 bits virtual\n"
+            "pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm "
+            "constant_tsc rep_good nopl cpuid pni pclmulqdq ssse3 fma cx16 sse4_1 sse4_2 "
+            "x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm cmp_legacy "
+            "abm sse4a misalignsse 3dnowprefetch bmi1 avx2 smep bmi2 erms rdseed adx smap "
+            "clflushopt clwb sha_ni xsaveopt vaes vpclmulqdq rdpid\n"
+            "bogomips\t: 5589.49\n"
+            "address sizes\t: 48 bits physical, 48 bits virtual\n"
         )
     return "\n".join(blocks) + "\n"
 
 
-def base_files(hostname: str, username: str) -> dict[str, str]:
+def _meminfo() -> str:
+    free = MEM_TOTAL_KB - 9_412_096
+    return (f"MemTotal:       {MEM_TOTAL_KB} kB\nMemFree:        {free} kB\n"
+            f"MemAvailable:   {free + 3_100_000} kB\nBuffers:          412188 kB\n"
+            "Cached:          3528012 kB\nSwapCached:            0 kB\n"
+            "SwapTotal:             0 kB\nSwapFree:              0 kB\n"
+            "HugePages_Total:       0\nHugePages_Free:        0\nHugepagesize:       2048 kB\n")
+
+
+def base_files(hostname: str, username: str,
+               honeytokens: Honeytokens | None = None) -> dict[str, str]:
     home = "/root" if username == "root" else f"/home/{username}"
     files = {
         "/etc/hostname": f"{hostname}\n",
@@ -80,10 +102,7 @@ def base_files(hostname: str, username: str) -> dict[str, str]:
         "UsePAM yes\nX11Forwarding yes\nPrintMotd no\n"
         "Subsystem sftp /usr/lib/openssh/sftp-server\n",
         "/proc/cpuinfo": _cpuinfo(),
-        "/proc/meminfo": "MemTotal:        4005096 kB\nMemFree:         2939112 kB\n"
-        "MemAvailable:    3341544 kB\nBuffers:           58712 kB\nCached:           "
-        "531688 kB\nSwapCached:            0 kB\nSwapTotal:             0 kB\n"
-        "SwapFree:              0 kB\n",
+        "/proc/meminfo": _meminfo(),
         "/proc/version": f"Linux version {KERNEL_RELEASE} (buildd@lcy02-amd64-045) "
         "(gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0, GNU ld (GNU Binutils for Ubuntu) "
         f"2.38) {KERNEL_VERSION}\n",
@@ -100,17 +119,27 @@ def base_files(hostname: str, username: str) -> dict[str, str]:
         "/var/log/auth.log": "",
         "/var/log/syslog": "",
         "/var/www/html/index.html": "<html><body><h1>It works!</h1></body></html>\n",
+        "/etc/fstab": "LABEL=cloudimg-rootfs\t/\text4\tdiscard,errors=remount-ro\t0 1\n"
+        "/dev/nvme1n1\t/data\txfs\tdefaults,noatime\t0 2\n",
     }
+    if honeytokens is not None:
+        files[f"{home}/.aws/credentials"] = honeytokens.aws_credentials()
+        files["/var/www/html/.env"] = honeytokens.env_file()
+        files["/var/www/html/.git/config"] = honeytokens.git_config()
     return files
 
 
 class FakeFS:
-    def __init__(self, hostname: str, username: str):
+    def __init__(self, hostname: str, username: str,
+                 honeytokens: Honeytokens | None = None):
         self.dirs: set[str] = set(BASE_DIRS)
         if username != "root":
             self.dirs |= {f"/home/{username}", f"/home/{username}/.ssh"}
         self.dirs.add("/home/ubuntu")
-        self.files: dict[str, str] = base_files(hostname, username)
+        if honeytokens is not None:
+            home = "/root" if username == "root" else f"/home/{username}"
+            self.dirs |= {f"{home}/.aws", "/var/www/html/.git", "/data"}
+        self.files: dict[str, str] = base_files(hostname, username, honeytokens)
         self.modes: dict[str, str] = {}
 
     @staticmethod
