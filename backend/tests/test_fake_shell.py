@@ -36,7 +36,7 @@ def test_echo_escapes_used_by_bots():
 
 
 def test_cpu_core_count_pipeline():
-    shell = FakeShell()
+    shell = FakeShell(troll=True)
     assert run(shell, "cat /proc/cpuinfo | grep name | wc -l") == "128\n"
     model = run(shell, "cat /proc/cpuinfo | grep name | head -n 1 | awk '{print $4,$5,$6}'")
     assert model == "AMD EPYC 7543\n"
@@ -48,7 +48,7 @@ def test_unknown_command():
 
 
 def test_busybox_detection_probe():
-    out, status = FakeShell().run("/bin/busybox BEEFLAG")
+    out, status = FakeShell(troll=True).run("/bin/busybox BEEFLAG")
     assert out == "BEEFLAG: applet not found\n" and status == 127
 
 
@@ -63,7 +63,7 @@ def test_wget_leaves_a_file_and_never_fetches():
 def test_redirect_into_authorized_keys():
     shell = FakeShell()
     run(shell, 'echo "ssh-rsa AAAA attacker" >> ~/.ssh/authorized_keys')
-    assert run(shell, "cat /root/.ssh/authorized_keys") == "ssh-rsa AAAA attacker\n"
+    assert run(shell, "cat /root/.ssh/authorized_keys").endswith("ssh-rsa AAAA attacker\n")
     assert run(shell, "ls /nope 2>/dev/null") == ""
 
 

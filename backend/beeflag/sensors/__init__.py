@@ -20,7 +20,8 @@ async def run_sensors(settings: Settings) -> None:
     recorder = Recorder(store)
     ssh = await start_ssh_server(settings, recorder)
     http = await start_http_server(settings, recorder)
-    tarpit = await start_tarpit(settings, recorder) if settings.tarpit_port else None
+    tarpit = (await start_tarpit(settings, recorder)
+              if settings.tarpit_port and settings.troll else None)
     log.info("SSH honeypot listening on %s:%s", settings.ssh_host, settings.ssh_port)
     log.info("HTTP honeypot listening on %s:%s", settings.http_host, settings.http_port)
     if tarpit:

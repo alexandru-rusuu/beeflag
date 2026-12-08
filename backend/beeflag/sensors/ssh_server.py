@@ -11,17 +11,19 @@ import logging
 import random
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 
 import asyncssh
-from asyncssh.encryption import get_default_encryption_algs
-from asyncssh.kex import get_default_kex_algs
-from asyncssh.mac import get_default_mac_algs
+from asyncssh.encryption import get_encryption_algs
+from asyncssh.kex import get_kex_algs
+from asyncssh.mac import get_mac_algs
 
 from ..classify import classify_command, extract_urls
 from ..config import Settings
 from ..honeytokens import Honeytokens
 from ..store import Recorder
+from .fake_fs import DREAM, STEALTH, FakeFS
 from .fake_shell import FakeShell
 
 log = logging.getLogger("beeflag.ssh")
@@ -45,7 +47,28 @@ WEAK_PASSWORDS = {
     "ubuntu", "raspberry", "1q2w3e4r", "1qaz2wsx", "zaq12wsx", "pass", "123qwe", "Aa123456",
 }
 
-# Old bots still speak these; asyncssh only enables them when asked.
+# What a stock Ubuntu 22.04 sshd (OpenSSH 8.9p1) offers, in its order, so scanners that
+# fingerprint the key exchange (HASSH, ssh-audit) see a normal server. asyncssh cannot do
+# sntrup761x25519, the only entry we have to leave out.
+OPENSSH_KEX = [
+    "curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256",
+    "ecdh-sha2-nistp384", "ecdh-sha2-nistp521", "sntrup761x25519-sha512@openssh.com",
+    "diffie-hellman-group-exchange-sha256", "diffie-hellman-group16-sha512",
+    "diffie-hellman-group18-sha512", "diffie-hellman-group14-sha256",
+]
+OPENSSH_CIPHERS = [
+    "chacha20-poly1305@openssh.com", "aes128-ctr", "aes192-ctr", "aes256-ctr",
+    "aes128-gcm@openssh.com", "aes256-gcm@openssh.com",
+]
+OPENSSH_MACS = [
+    "umac-64-etm@openssh.com", "umac-128-etm@openssh.com", "hmac-sha2-256-etm@openssh.com",
+    "hmac-sha2-512-etm@openssh.com", "hmac-sha1-etm@openssh.com", "umac-64@openssh.com",
+    "umac-128@openssh.com", "hmac-sha2-256", "hmac-sha2-512", "hmac-sha1",
+]
+FS_CACHE_SIZE = 1000  # attackers coming back get their files back, like on a real box
+FS_CACHE_TTL = 7 * 24 * 3600
+
+# Troll mode only: old bots still speak these, but no modern sshd offers them.
 LEGACY_KEX = ["diffie-hellman-group-exchange-sha1", "diffie-hellman-group1-sha1"]
 LEGACY_CIPHERS = ["aes128-cbc", "aes256-cbc", "3des-cbc"]
 LEGACY_MACS = ["hmac-md5", "hmac-sha1-96"]
@@ -78,6 +101,19 @@ class SensorContext:
         self.store = recorder.store
         self.policy = LoginPolicy(settings.ssh_login_policy)
         self.honeytokens = Honeytokens.from_settings(settings)
+        self._filesystems: OrderedDict[tuple[str, str], tuple[float, FakeFS]] = OrderedDict()
+
+    def filesystem(self, ip: str, username: str) -> FakeFS:
+        """The same attacker sees the same files on every visit (bounded LRU)."""
+        key, now = (ip, username), time.time()
+        hit = self._filesystems.pop(key, None)
+        fs = hit[1] if hit and now - hit[0] < FS_CACHE_TTL else FakeFS(
+            self.settings.ssh_hostname, username, self.honeytokens,
+            DREAM if self.settings.troll else STEALTH)
+        self._filesystems[key] = (now, fs)
+        while len(self._filesystems) > FS_CACHE_SIZE:
+            self._filesystems.popitem(last=False)
+        return fs
 
 
 class HoneypotServer(asyncssh.SSHServer):
@@ -198,7 +234,8 @@ async def handle_process(process: asyncssh.SSHServerProcess) -> None:
     server: HoneypotServer = process.get_extra_info("beeflag_server")
     settings = server.ctx.settings
     shell = FakeShell(settings.ssh_hostname, server.username, server.src_ip,
-                      honeytokens=server.ctx.honeytokens, troll=settings.troll)
+                      honeytokens=server.ctx.honeytokens, troll=settings.troll,
+                      fs=server.ctx.filesystem(server.src_ip, server.username))
 
     if process.subsystem:  # sftp and friends are not offered
         process.exit(1)
@@ -212,6 +249,16 @@ async def handle_process(process: asyncssh.SSHServerProcess) -> None:
         process.stdout.write(output)
         process.exit(status)
         return
+
+    try:
+        await _interactive(process, server, shell)
+    finally:
+        shell.save_history()
+
+
+async def _interactive(process: asyncssh.SSHServerProcess, server: HoneypotServer,
+                       shell: FakeShell) -> None:
+    settings = server.ctx.settings
 
     started = time.monotonic()
     motd = shell.motd()
@@ -253,8 +300,9 @@ def load_host_keys(key_dir: Path) -> list[asyncssh.SSHKey]:
     """Load the server's host keys, creating them on first run so the fingerprint stays put."""
     key_dir.mkdir(parents=True, exist_ok=True)
     keys = []
-    for algorithm, name in (("ssh-ed25519", "ssh_host_ed25519_key"),
-                            ("ssh-rsa", "ssh_host_rsa_key")):
+    for algorithm, name in (("ssh-rsa", "ssh_host_rsa_key"),
+                            ("ecdsa-sha2-nistp256", "ssh_host_ecdsa_key"),
+                            ("ssh-ed25519", "ssh_host_ed25519_key")):
         path = key_dir / name
         if path.exists():
             keys.append(asyncssh.read_private_key(str(path)))
@@ -266,17 +314,33 @@ def load_host_keys(key_dir: Path) -> list[asyncssh.SSHKey]:
     return keys
 
 
+def _host_keypairs(key_dir: Path, legacy: bool) -> list[asyncssh.SSHKeyPair]:
+    """Offer host key algorithms in OpenSSH 8.9's order; it no longer signs with ssh-rsa."""
+    pairs = asyncssh.load_keypairs(load_host_keys(key_dir))
+    for pair in pairs:
+        if pair.algorithm == b"ssh-rsa":
+            pair.host_key_algorithms = [b"rsa-sha2-512", b"rsa-sha2-256"] + (
+                [b"ssh-rsa"] if legacy else [])
+    return pairs
+
+
 async def start_ssh_server(settings: Settings, recorder: Recorder,
                            port: int | None = None) -> asyncssh.SSHAcceptor:
     ctx = SensorContext(settings, recorder)
-    kex = [a.decode() for a in get_default_kex_algs()] + LEGACY_KEX
-    ciphers = [a.decode() for a in get_default_encryption_algs()]
-    macs = [a.decode() for a in get_default_mac_algs()]
+    def supported(wanted: list[str], available: list[bytes]) -> list[str]:
+        names = {a.decode() for a in available}
+        return [a for a in wanted if a in names]
+
+    legacy = settings.troll  # a real 22.04 box refuses these; offering them is a tell
+    kex = supported(OPENSSH_KEX, get_kex_algs()) + (LEGACY_KEX if legacy else [])
+    ciphers = supported(OPENSSH_CIPHERS, get_encryption_algs()) + (
+        LEGACY_CIPHERS if legacy else [])
+    macs = supported(OPENSSH_MACS, get_mac_algs()) + (LEGACY_MACS if legacy else [])
     return await asyncssh.create_server(
         lambda: HoneypotServer(ctx),
         settings.ssh_host,
         settings.ssh_port if port is None else port,
-        server_host_keys=load_host_keys(settings.host_key_dir),
+        server_host_keys=_host_keypairs(settings.host_key_dir, legacy),
         server_version=settings.ssh_version,
         process_factory=handle_process,
         encoding="utf-8",
@@ -284,8 +348,9 @@ async def start_ssh_server(settings: Settings, recorder: Recorder,
         utf8_decode_errors="replace",
         rdns_lookup=False,
         kex_algs=kex,
-        encryption_algs=ciphers + LEGACY_CIPHERS,
-        mac_algs=macs + LEGACY_MACS,
+        encryption_algs=ciphers,
+        mac_algs=macs,
+        compression_algs=["none", "zlib@openssh.com"],
         login_timeout=60,
         keepalive_interval=30,
         keepalive_count_max=3,

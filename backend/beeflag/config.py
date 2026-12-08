@@ -72,7 +72,7 @@ def load_settings() -> Settings:
         ssh_version=_env("SSH_VERSION", "OpenSSH_8.9p1 Ubuntu-3ubuntu0.10"),
         ssh_hostname=_env("SSH_HOSTNAME", "srv-prod-01"),
         ssh_login_policy=_env("SSH_LOGIN_POLICY", "weak"),
-        troll=_flag("TROLL", "1"),
+        troll=_flag("TROLL", "0"),
         ssh_motd_banner=_env("SSH_MOTD_BANNER", "Welcome to BeeFlag 🐝, you've been logged."),
         tarpit_host=_env("TARPIT_HOST", "0.0.0.0"),
         tarpit_port=int(_env("TARPIT_PORT", "2223")),

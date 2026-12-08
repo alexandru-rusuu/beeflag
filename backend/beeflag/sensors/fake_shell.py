@@ -8,6 +8,8 @@ next steps of the attack.
 
 from __future__ import annotations
 
+import ast
+import fnmatch
 import hashlib
 import posixpath
 import random
@@ -17,20 +19,8 @@ import time
 from collections.abc import Callable
 
 from ..honeytokens import Honeytokens
-from .fake_fs import (
-    ARCH,
-    CPU_CORES,
-    CPU_CORES_PER_SOCKET,
-    CPU_MODEL,
-    CPU_SOCKETS,
-    CPU_THREADS_PER_CORE,
-    GPU_COUNT,
-    GPU_MODEL,
-    KERNEL_RELEASE,
-    KERNEL_VERSION,
-    MEM_TOTAL_KB,
-    FakeFS,
-)
+from .fake_awk import run_awk
+from .fake_fs import ARCH, DREAM, KERNEL_RELEASE, KERNEL_VERSION, STEALTH, FakeFS, Machine
 
 Result = tuple[str, str, int]  # stdout, stderr, exit status
 
@@ -41,11 +31,49 @@ _SIMPLE_ESCAPES = {
 }
 _VAR = re.compile(r"\$\{(\w+)\}|\$(\w+|\?|\$)")
 _SUBST = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
+_ARITH = re.compile(r"\$\(\(([^()]*(?:\([^()]*\)[^()]*)*)\)\)")
+_ARITH_OK = re.compile(r"[\d\s+\-*/%()<>=!&|^~?:]*")
+_SYMLINKS = {"/bin": "usr/bin", "/sbin": "usr/sbin", "/lib": "usr/lib",
+             "/lib32": "usr/lib32", "/lib64": "usr/lib64", "/libx32": "usr/libx32"}
+
+
+def _arith(expr: str, env: dict[str, str]) -> str:
+    """Evaluate a bash $((...)) integer expression without ever running Python code."""
+    expr = re.sub(r"\$?\b([A-Za-z_]\w*)\b",
+                  lambda m: str(int(env.get(m.group(1), "0") or 0)
+                                if (env.get(m.group(1), "0") or "0").lstrip("-").isdigit()
+                                else 0), expr)
+    if not _ARITH_OK.fullmatch(expr) or len(expr) > 200:
+        return "0"
+    expr = expr.replace("&&", " and ").replace("||", " or ").replace("/", "//")
+    expr = re.sub(r"!(?!=)", " not ", expr)
+    try:
+        tree = ast.parse(expr.strip() or "0", mode="eval")
+        allowed = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare,
+                   ast.Constant, ast.operator, ast.unaryop, ast.boolop, ast.cmpop, ast.IfExp)
+        if not all(isinstance(n, allowed) for n in ast.walk(tree)):
+            return "0"
+        for n in ast.walk(tree):
+            if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Pow, ast.LShift)):
+                return "0"
+        value = eval(compile(tree, "<arith>", "eval"), {"__builtins__": {}}, {})  # noqa: S307
+        return str(int(value))
+    except Exception:  # noqa: BLE001
+        return "0"
 _MINER = re.compile(
     r"xmrig|xmr-?stak|minerd|cpuminer|nbminer|t-rex|lolminer|kdevtmpfsi|kinsing|c3pool|"
     r"moneroocean|nicehash|stratum\+(tcp|ssl)|--donate-level|\bminer\b|\.miner|\bmine\b",
     re.I,
 )
+_STARTED = time.time()
+_BUILTINS = {
+    "cd", "echo", "printf", "export", "pwd", "history", "exit", "logout", "test", "[", "[[",
+    "type", "command", "alias", "unalias", "unset", "set", "source", ".", "true", "false",
+    "read", "kill", "ulimit", "umask", "wait", "trap", "shopt", "disown", "jobs", "bg", "fg",
+    "hash", "help", "let", "local", "declare", "eval", "exec", "times", ":",
+}
+_KEYWORDS = {"if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done"}
+MAX_LOOP = 200  # iterations per loop, so "while true" cannot hang the session
 _WIPE_TARGETS = {"/", "/*", "/.", "/..", "/bin", "/etc", "/usr", "/var", "/home", "/root", "/boot"}
 
 
@@ -102,6 +130,7 @@ def _split_unquoted(text: str, separators: tuple[str, ...]) -> list[tuple[str | 
     buf: list[str] = []
     quote: str | None = None
     op: str | None = None
+    depth, backtick = 0, False
     i = 0
     while i < len(text):
         c = text[i]
@@ -118,6 +147,18 @@ def _split_unquoted(text: str, separators: tuple[str, ...]) -> list[tuple[str | 
         elif c == "\\" and i + 1 < len(text):
             buf.append(text[i : i + 2])
             i += 1
+        elif c == "$" and text.startswith("$(", i):
+            depth += 1
+            buf.append("$(")
+            i += 1
+        elif c == ")" and depth:
+            depth -= 1
+            buf.append(c)
+        elif c == "`":
+            backtick = not backtick
+            buf.append(c)
+        elif depth or backtick:
+            buf.append(c)
         else:
             sep = next((s for s in separators if text.startswith(s, i)), None)
             # "&" inside "2>&1", "&>" or ">&" is a redirection, not a separator
@@ -154,6 +195,183 @@ def tokenize(text: str) -> list[str]:
         return text.split()
 
 
+def _split_keywords(parts: list[tuple[str | None, str]]) -> list[tuple[str | None, str]]:
+    """Peel shell keywords off the front of each segment: "do echo x" -> "do", "echo x"."""
+    out: list[tuple[str | None, str]] = []
+    for op, text in parts:
+        rest = text.strip()
+        while True:
+            word, _, tail = rest.partition(" ")
+            if word in {"then", "do", "else"} and tail.strip():
+                out.append((op, word))
+                op, rest = None, tail.strip()
+                continue
+            if word in {"if", "elif", "while", "until"} and tail.strip():
+                out.append((op, word))
+                op, rest = None, tail.strip()
+                break
+            if word in {"fi", "done"}:  # "done 2>/dev/null", "done < file": ignore the rest
+                rest = word
+            break
+        out.append((op, rest))
+    return out
+
+
+class _Parse:
+    """Turns a chain of segments into nested if/for/while nodes."""
+
+    def __init__(self, parts: list[tuple[str | None, str]]):
+        self.parts = _split_keywords(parts)
+        self.i = 0
+
+    def word(self) -> str:
+        if self.i >= len(self.parts):
+            return ""
+        return self.parts[self.i][1].split(" ", 1)[0]
+
+    def block(self, stop: set[str]) -> list[tuple[str | None, tuple]]:
+        items: list[tuple[str | None, tuple]] = []
+        while self.i < len(self.parts) and self.word() not in stop:
+            op, text = self.parts[self.i]
+            word = self.word()
+            if word == "if":
+                self.i += 1
+                items.append((op, self._if()))
+            elif word in {"while", "until"}:
+                self.i += 1
+                cond = self.block({"do"})
+                body = self._do_body()
+                items.append((op, ("while", cond, body, word == "until")))
+            elif word == "for":
+                self.i += 1
+                header = text[3:].strip()
+                var, _, words = header.partition(" ")
+                words = words.strip()
+                words = words[2:].strip() if words.startswith("in") else ""
+                items.append((op, ("for", var, words, self._do_body())))
+            elif word in _KEYWORDS:  # stray keyword: bash says it is a syntax error
+                self.i += 1
+                items.append((op, ("error", word)))
+            else:
+                self.i += 1
+                items.append((op, ("cmd", text)))
+        return items
+
+    def _expect(self, word: str) -> None:
+        if self.word() == word:
+            self.i += 1
+
+    def _do_body(self) -> list:
+        self._expect("do")
+        body = self.block({"done"})
+        self._expect("done")
+        return body
+
+    def _if(self) -> tuple:
+        branches = []
+        cond = self.block({"then"})
+        self._expect("then")
+        body = self.block({"elif", "else", "fi"})
+        branches.append((cond, body))
+        other: list = []
+        while self.word() == "elif":
+            self.i += 1
+            cond = self.block({"then"})
+            self._expect("then")
+            branches.append((cond, self.block({"elif", "else", "fi"})))
+        if self.word() == "else":
+            self.i += 1
+            other = self.block({"fi"})
+        self._expect("fi")
+        return ("if", branches, other)
+
+
+_KTHREADS = [
+    "kthreadd", "rcu_gp", "rcu_par_gp", "slub_flushwq", "netns", "kworker/0:0H-events_highpri",
+    "mm_percpu_wq", "rcu_tasks_rude_kthread", "rcu_tasks_trace_kthread", "ksoftirqd/0",
+    "rcu_sched", "migration/0", "idle_inject/0", "cpuhp/0", "kdevtmpfs", "inet_frag_wq",
+    "kauditd", "khungtaskd", "oom_reaper", "writeback", "kcompactd0", "ksmd", "khugepaged",
+    "kintegrityd", "kblockd", "blkcg_punt_bio", "tpm_dev_wq", "ata_sff", "md", "edac-poller",
+    "devfreq_wq", "watchdogd", "kworker/u4:1-events_unbound", "kswapd0", "ecryptfs-kthread",
+    "kthrotld", "acpi_thermal_pm", "scsi_eh_0", "scsi_tmf_0", "vfio-irqfd-clea", "mld",
+    "ipv6_addrconf", "kstrp", "zswap-shrink", "kworker/u5:0", "charger_manager", "jbd2/sda1-8",
+    "ext4-rsv-conver", "cryptd", "kworker/0:1H-kblockd", "kworker/1:2-events",
+]
+_SERVICES = [
+    ("root", "/lib/systemd/systemd-journald", 48_000, 15_872, "Ss"),
+    ("root", "/lib/systemd/systemd-udevd", 25_000, 6_528, "Ss"),
+    ("root", "/sbin/multipathd -d -s", 280_000, 27_200, "SLsl"),
+    ("systemd+", "/lib/systemd/systemd-networkd", 16_000, 8_064, "Ss"),
+    ("systemd+", "/lib/systemd/systemd-resolved", 25_000, 12_800, "Ss"),
+    ("systemd+", "/lib/systemd/systemd-timesyncd", 89_000, 6_656, "Ssl"),
+    ("root", "/usr/sbin/cron -f -P", 6_896, 2_944, "Ss"),
+    ("message+", "@dbus-daemon --system --address=systemd: --nofork --nopidfile "
+     "--systemd-activation --syslog-only", 8_800, 4_992, "Ss"),
+    ("root", "/usr/bin/python3 /usr/bin/networkd-dispatcher --run-startup-triggers",
+     32_000, 20_224, "Ss"),
+    ("syslog", "/usr/sbin/rsyslogd -n -iNONE", 222_400, 5_400, "Ssl"),
+    ("root", "/usr/lib/snapd/snapd", 1_456_000, 32_768, "Ssl"),
+    ("root", "/lib/systemd/systemd-logind", 15_000, 7_424, "Ss"),
+    ("root", "/sbin/agetty -o -p -- \\u --noclear tty1 linux", 6_172, 1_152, "Ss+"),
+    ("root", "/sbin/agetty -o -p -- \\u --keep-baud 115200,57600,38400,9600 ttyS0 vt220",
+     6_216, 2_048, "Ss+"),
+    ("root", "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups", 15_432, 9_044, "Ss"),
+    ("root", "/usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown "
+     "--wait-for-signal", 109_740, 21_388, "Ssl"),
+    ("root", "/usr/libexec/polkitd --no-debug", 234_000, 7_552, "Ssl"),
+    ("root", "nginx: master process /usr/sbin/nginx -g daemon on; master_process on;",
+     55_276, 1_588, "Ss"),
+    ("www-data", "nginx: worker process", 55_924, 5_524, "S"),
+    ("www-data", "nginx: worker process", 55_924, 5_524, "S"),
+    ("root", "php-fpm: master process (/etc/php/8.1/fpm/php-fpm.conf)", 205_000, 21_000,
+     "Ss"),
+    ("www-data", "php-fpm: pool www", 205_480, 10_812, "S"),
+    ("www-data", "php-fpm: pool www", 205_480, 10_812, "S"),
+    ("mysql", "/usr/sbin/mysqld", 1_757_000, 389_120, "Ssl"),
+    ("root", "/usr/lib/policykit-1/polkitd --no-debug", 234_000, 7_200, "Ssl"),
+]
+
+
+def _process_table(shell: FakeShell, rng: random.Random) -> list[dict]:
+    """Kernel threads, services and this session: what ps and /proc agree on."""
+    boot = time.strftime("%b%d", time.gmtime(shell.boot_time))
+    procs = [{"user": "root", "pid": 1, "cmd": "/sbin/init", "vsz": 167_744, "rss": 11_392,
+              "stat": "Ss", "tty": "?", "start": boot, "kernel": False}]
+    pid = 2
+    threads = list(_KTHREADS)
+    for cpu in range(1, min(shell.m.cpus, 32)):
+        threads[10:10] = [f"cpuhp/{cpu}", f"idle_inject/{cpu}", f"migration/{cpu}",
+                          f"ksoftirqd/{cpu}", f"kworker/{cpu}:0H-events_highpri"]
+    for name in threads:
+        procs.append({"user": "root", "pid": pid, "cmd": f"[{name}]", "vsz": 0, "rss": 0,
+                      "stat": "I<" if "kworker" in name or name.endswith("wq") else "S",
+                      "tty": "?", "start": boot, "kernel": True})
+        pid += rng.randint(1, 3)
+    pid += rng.randint(100, 300)
+    for user, cmd, vsz, rss, stat in _SERVICES:
+        procs.append({"user": user, "pid": pid, "cmd": cmd, "vsz": vsz, "rss": rss,
+                      "stat": stat, "tty": "tty1" if "tty1" in cmd else "ttyS0"
+                      if "ttyS0" in cmd else "?", "start": boot, "kernel": False})
+        pid += rng.randint(2, 60)
+    now = time.strftime("%H:%M", time.gmtime())
+    base = random.randint(20_000, 60_000)
+    shell.session_pid = base + 3
+    procs += [
+        {"user": "root", "pid": base, "cmd": f"sshd: {shell.username} [priv]", "vsz": 17_180,
+         "rss": 10_960, "stat": "Ss", "tty": "?", "start": now, "kernel": False},
+        {"user": shell.username, "pid": base + 2, "cmd": f"sshd: {shell.username}@pts/0",
+         "vsz": 17_312, "rss": 6_980, "stat": "S", "tty": "?", "start": now, "kernel": False},
+        {"user": shell.username, "pid": base + 3, "cmd": "-bash", "vsz": 8_916, "rss": 5_444,
+         "stat": "Ss", "tty": "pts/0", "start": now, "kernel": False},
+    ]
+    return procs
+
+
+def _hex_addr(ip: str, port: int) -> str:
+    parts = [int(p) for p in ip.split(".")] if ip.count(".") == 3 else [0, 0, 0, 0]
+    return "".join(f"{p:02X}" for p in reversed(parts)) + f":{port:04X}"
+
+
 class FakeShell:
     """Answers shell commands for one SSH session."""
 
@@ -161,13 +379,19 @@ class FakeShell:
 
     def __init__(self, hostname: str = "srv-prod-01", username: str = "root",
                  client_ip: str = "10.0.0.2", *, honeytokens: Honeytokens | None = None,
-                 troll: bool = False):
+                 troll: bool = False, fs: FakeFS | None = None,
+                 machine: Machine | None = None):
         self.hostname = hostname
         self.username = username
         self.client_ip = client_ip
         self.home = "/root" if username == "root" else f"/home/{username}"
-        self.fs = FakeFS(hostname, username, honeytokens)
         self.troll = troll
+        self.m: Machine = machine or (DREAM if troll else STEALTH)
+        #: ``fs`` lets an attacker who comes back find the files they left last time
+        self.fs = fs if fs is not None else FakeFS(hostname, username, honeytokens, self.m)
+        #: whether stdout is a terminal (ls prints one name per line into a pipe)
+        self._tty = True
+        self._last_stage = True
         #: extra seconds the SSH server should wait before showing the last output
         #: (troll mode: downloads crawl, "rm -rf /" takes its time)
         self.pending_delay = 0.0
@@ -183,8 +407,15 @@ class FakeShell:
         self.history: list[str] = []
         self.exited = False
         self.last_status = 0
-        self.boot_time = time.time() - random.randint(3, 60) * 86400 - random.randint(0, 86400)
+        # the same host must report the same uptime on every visit
+        seed = random.Random(f"{hostname}:boot")
+        self.boot_time = _STARTED - seed.randint(20, 60) * 86400 - seed.randint(0, 86400)
+        self.last_login = time.time() - seed.randint(3600, 400000)
+        self.session_pid = 0
+        self.processes = _process_table(self, seed)
+        self._register_proc()
         self._depth = 0
+        self._steps = 0
         self.commands: dict[str, Callable[[list[str], str], Result]] = self._command_table()
 
     # -- public API ------------------------------------------------------------------------
@@ -204,21 +435,94 @@ class FakeShell:
 
     def motd(self) -> str:
         now = time.strftime("%a %b %e %H:%M:%S UTC %Y", time.gmtime())
-        last = time.strftime(
-            "%a %b %e %H:%M:%S %Y", time.gmtime(time.time() - random.randint(3600, 400000))
-        )
+        last = time.strftime("%a %b %e %H:%M:%S %Y", time.gmtime(self.last_login))
+        mem = 2 if self.troll else 23
         return (
             f"Welcome to Ubuntu 22.04.3 LTS (GNU/Linux {KERNEL_RELEASE} {ARCH})\n\n"
             " * Documentation:  https://help.ubuntu.com\n"
             " * Management:     https://landscape.canonical.com\n"
             " * Support:        https://ubuntu.com/pro\n\n"
             f"  System information as of {now}\n\n"
-            "  System load:  0.08               Processes:             1043\n"
+            f"  System load:  0.08               Processes:             "
+            f"{len(self.processes)}\n"
             "  Usage of /:   23.4% of 38.58GB   Users logged in:       0\n"
-            "  Memory usage: 2%                 IPv4 address for eth0: 10.0.0.12\n"
+            f"  Memory usage: {mem}%                IPv4 address for eth0: 10.0.0.12\n"
             "  Swap usage:   0%\n\n"
+            "Expanded Security Maintenance for Applications is not enabled.\n\n"
+            "14 updates can be applied immediately.\n"
+            "To see these additional updates run: apt list --upgradable\n\n"
+            "Enable ESM Apps to receive additional future security updates.\n"
+            "See https://ubuntu.com/esm or run: sudo pro status\n\n\n"
             f"Last login: {last} from 10.0.0.2\n"
         )
+
+    def save_history(self) -> None:
+        """Like bash on logout: append this session's commands to ~/.bash_history."""
+        if self.history:
+            self.fs.write(f"{self.home}/.bash_history",
+                          "".join(f"{c}\n" for c in self.history), append=True)
+
+    def _register_proc(self) -> None:
+        """Fill /proc so it agrees with ps, uptime and the network."""
+        fs = self.fs
+        # a returning visitor's FS still holds the last session's pids: start clean
+        stale = re.compile(r"/proc/\d+(/|$)")
+        fs.dirs = {d for d in fs.dirs if not stale.match(d)}
+        fs.dynamic = {k: v for k, v in fs.dynamic.items() if not stale.match(k)}
+        for proc in self.processes:
+            pid = proc["pid"]
+            fs.dirs.add(f"/proc/{pid}")
+            cmd = proc["cmd"]
+            name = cmd.strip("[]").split()[0].rsplit("/", 1)[-1].rstrip(":").lstrip("-")
+            fs.dynamic[f"/proc/{pid}/cmdline"] = (
+                lambda c=cmd: "" if c.startswith("[") else c.replace(" ", "\0") + "\0")
+            fs.dynamic[f"/proc/{pid}/comm"] = lambda n=name: n[:15] + "\n"
+            fs.dynamic[f"/proc/{pid}/status"] = (
+                lambda n=name, p=pid, u=proc["user"]: f"Name:\t{n[:15]}\nState:\tS (sleeping)\n"
+                f"Pid:\t{p}\nPPid:\t{1 if p > 2 else 0}\nUid:\t"
+                f"{0 if u == 'root' else 1000}\nThreads:\t1\n")
+        fs.dirs.add("/proc/self")
+        for name in ("cmdline", "comm", "status"):
+            fs.dynamic[f"/proc/self/{name}"] = fs.dynamic[f"/proc/{self.session_pid}/{name}"]
+        fs.dynamic.update({
+            "/proc/uptime": self._proc_uptime,
+            "/proc/loadavg": lambda: f"0.08 0.03 0.01 1/{len(self.processes)} "
+                                     f"{self.session_pid + 40}\n",
+            "/proc/net/tcp": self._proc_net_tcp,
+            "/proc/net/dev": self._proc_net_dev,
+            "/proc/stat": self._proc_stat,
+        })
+
+    def _proc_uptime(self) -> str:
+        up = time.time() - self.boot_time
+        return f"{up:.2f} {up * self.m.cpus * 0.97:.2f}\n"
+
+    def _proc_stat(self) -> str:
+        up = int(time.time() - self.boot_time)
+        return (f"cpu  {up * 3} 0 {up} {up * 97} 0 0 0 0 0 0\nbtime {int(self.boot_time)}\n"
+                f"processes {self.session_pid + 40}\n")
+
+    def _proc_net_tcp(self) -> str:
+        head = ("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt"
+                "   uid  timeout inode\n")
+        rows = [("0.0.0.0", 22, "0.0.0.0", 0, "0A"), ("127.0.0.53", 53, "0.0.0.0", 0, "0A"),
+                ("0.0.0.0", 80, "0.0.0.0", 0, "0A"), ("127.0.0.1", 3306, "0.0.0.0", 0, "0A"),
+                ("10.0.0.12", 22, self.client_ip, 51234, "01"),
+                ("10.0.0.12", 46018, "169.254.169.254", 80, "06")]
+        return head + "".join(
+            f"{i:>4}: {_hex_addr(a, ap)} {_hex_addr(b, bp)} {st} 00000000:00000000 "
+            f"00:00000000 00000000     0        0 {18741 + i * 113} 1 0000000000000000 100 0 0"
+            " 10 0\n" for i, (a, ap, b, bp, st) in enumerate(rows))
+
+    def _proc_net_dev(self) -> str:
+        up = int(time.time() - self.boot_time)
+        return ("Inter-|   Receive                                                |  Transmit\n"
+                " face |bytes    packets errs drop fifo frame compressed multicast|bytes    "
+                "packets errs drop fifo colls carrier compressed\n"
+                f"    lo: {up * 41:>8} {up // 9:>7}    0    0    0     0          0         0 "
+                f"{up * 41:>8} {up // 9:>7}    0    0    0     0       0          0\n"
+                f"  eth0: {up * 7313:>8} {up * 3:>7}    0    0    0     0          0         0 "
+                f"{up * 2287:>8} {up * 2:>7}    0    0    0     0       0          0\n")
 
     def run(self, line: str) -> tuple[str, int]:
         """Run one command line; return what the terminal shows and the exit status."""
@@ -226,20 +530,66 @@ class FakeShell:
             self.history.append(line)
         self._depth += 1
         try:
-            line = self._substitute(line)
-            output: list[str] = []
-            status = self.last_status
-            for op, segment in split_chain(line):
-                if self.exited:
-                    break
-                if (op == "&&" and status != 0) or (op == "||" and status == 0):
-                    continue
-                out, status = self._run_pipeline(segment)
-                self.last_status = status
-                output.append(out)
-            return "".join(output), status
+            if self._depth > self.MAX_DEPTH + 2:
+                return "", 0
+            self._steps = 0 if self._depth == 1 else self._steps
+            return self._exec(_Parse(split_chain(line)).block(set()))
         finally:
             self._depth -= 1
+
+    def _exec(self, items: list) -> tuple[str, int]:
+        output: list[str] = []
+        status = self.last_status
+        for op, node in items:
+            if self.exited:
+                break
+            if (op == "&&" and status != 0) or (op == "||" and status == 0):
+                continue
+            out, status = self._exec_node(node)
+            self.last_status = status
+            output.append(out)
+        return "".join(output), status
+
+    def _exec_node(self, node: tuple) -> tuple[str, int]:
+        self._steps += 1
+        if self._steps > MAX_LOOP * 5:
+            return "", 1
+        kind = node[0]
+        if kind == "cmd":
+            return self._run_pipeline(self._substitute(node[1]))
+        if kind == "if":
+            for cond, body in node[1]:
+                out, status = self._exec(cond)
+                if status == 0:
+                    more, status = self._exec(body)
+                    return out + more, status
+                if self.exited:
+                    return out, status
+            if node[2]:
+                return self._exec(node[2])
+            return "", 0
+        if kind == "for":
+            _, var, words, body = node
+            output, status = [], 0
+            for word in tokenize(self._substitute(words))[:MAX_LOOP]:
+                self.env[var] = word
+                out, status = self._exec(body)
+                output.append(out)
+                if self.exited:
+                    break
+            return "".join(output), status
+        if kind == "while":
+            _, cond, body, until = node
+            output, status = [], 0
+            for _ in range(MAX_LOOP):
+                out, cstatus = self._exec(cond)
+                output.append(out)
+                if (cstatus == 0) == until or self.exited:
+                    break
+                out, status = self._exec(body)
+                output.append(out)
+            return "".join(output), status
+        return f"-bash: syntax error near unexpected token `{node[1]}'\n", 2
 
     # -- parsing ---------------------------------------------------------------------------
 
@@ -260,14 +610,20 @@ class FakeShell:
                 return str(random.randint(1000, 30000))
             return self.env.get(name, "")
 
-        return _outside_single_quotes(line, lambda part: _VAR.sub(variable,
-                                                                    _SUBST.sub(command, part)))
+        def arith(match: re.Match[str]) -> str:
+            return _arith(_SUBST.sub(command, match.group(1)), self.env)
+
+        return _outside_single_quotes(line, lambda part: _VAR.sub(
+            variable, _SUBST.sub(command, _ARITH.sub(arith, part))))
 
     def _run_pipeline(self, segment: str) -> tuple[str, int]:
         stdin, errors, status = "", [], 0
-        for stage in split_pipeline(segment):
+        stages = split_pipeline(segment)
+        for index, stage in enumerate(stages):
+            self._last_stage = index == len(stages) - 1
             stdin, err, status = self._run_simple(stage, stdin)
             errors.append(err)
+        self._last_stage = True
         return "".join(errors) + stdin, status
 
     def _run_simple(self, stage: str, stdin: str) -> Result:
@@ -275,6 +631,7 @@ class FakeShell:
         if not tokens or tokens[0].startswith("#"):
             return "", "", 0
         args, redirects = self._parse_redirects(tokens)
+        self._tty = self._last_stage and not redirects["stdout"] and self._depth <= 1
         for path in redirects["stdin"]:
             stdin = self.fs.read(self._path(path)) or ""
 
@@ -294,6 +651,8 @@ class FakeShell:
         name = args[0]
         program = name.rsplit("/", 1)[-1]
         handler = self.commands.get(program)
+        if handler is not None and program not in _BUILTINS and self._where(name) is None:
+            handler = None  # e.g. busybox or tftp: not on a stock Ubuntu server
         if handler is None:
             out, err, status = self._run_unknown(name, args[1:])
         else:
@@ -398,7 +757,15 @@ class FakeShell:
             "who": self._who,
             "free": self._free,
             "df": self._df,
-            "nproc": lambda a, s: (f"{CPU_CORES}\n", "", 0),
+            "nproc": lambda a, s: (f"{self.m.cpus}\n", "", 0),
+            "find": self._find,
+            "test": self._test,
+            "[": self._test,
+            "[[": self._test,
+            "stat": self._stat,
+            "readlink": lambda a, s: ("/usr/bin/bash\n" if a and "exe" in a[-1] else "", "",
+                                      0 if a and "exe" in a[-1] else 1),
+            "sha1sum": lambda a, s: self._hashsum(a, s, "sha1"),
             "lscpu": self._lscpu,
             "ifconfig": self._ifconfig,
             "ip": self._ip,
@@ -409,8 +776,8 @@ class FakeShell:
             "printenv": self._env,
             "export": self._export,
             "which": self._which,
-            "type": self._which,
-            "command": self._which,
+            "type": lambda a, s: self._which(a, s, "type"),
+            "command": lambda a, s: self._which(a, s, "command"),
             "mkdir": self._mkdir,
             "touch": self._touch,
             "rm": self._rm,
@@ -467,8 +834,10 @@ class FakeShell:
             "nvidia-smi": self._nvidia_smi,
             "dmidecode": lambda a, s: ("# dmidecode 3.3\n", "", 0),
             "lsblk": lambda a, s: ("NAME    MAJ:MIN RM  SIZE RO TYPE MOUNTPOINTS\nsda       "
-                                   "8:0    0 38.6G  0 disk \n└─sda1    8:1    0 38.5G  0 part "
-                                   "/\nnvme1n1 259:0    0  3.5T  0 disk /data\n", "", 0),
+                                   "8:0    0 38.6G  0 disk \n├─sda1    8:1    0 38.5G  0 part "
+                                   "/\n└─sda15   8:15   0  105M  0 part /boot/efi\n"
+                                   + ("nvme1n1 259:0    0  3.5T  0 disk /data\n"
+                                      if self.m.data_disk else ""), "", 0),
         })
         return table
 
@@ -534,7 +903,12 @@ class FakeShell:
         out, err, status = [], [], 0
         for raw in paths:
             path = self._path(raw)
-            if self.fs.is_file(path):
+            link = _SYMLINKS.get(posixpath.normpath(posixpath.join(self.cwd, raw)))
+            if link and (long or "d" in flags) and not raw.endswith("/"):
+                names = [(raw, path)]
+                out.append(self._ls_line(raw, path, link) if long else raw + "\n")
+                continue
+            if self.fs.is_file(path) or "d" in flags:
                 names = [(raw, path)]
             elif self.fs.is_dir(path):
                 entries = self.fs.listdir(path)
@@ -550,15 +924,19 @@ class FakeShell:
                 status = 2
                 continue
             if long:
-                if self.fs.is_dir(path):
+                if self.fs.is_dir(path) and "d" not in flags:
                     out.append(f"total {4 * max(len(names), 1)}\n")
-                out.extend(self._ls_line(name, full) for name, full in names)
+                out.extend(self._ls_line(name, full, _SYMLINKS.get(full))
+                           for name, full in names)
             elif names:
-                out.append("  ".join(name for name, _ in names) + "\n")
+                joiner = "  " if self._tty and "1" not in flags else "\n"
+                out.append(joiner.join(name for name, _ in names) + "\n")
         return "".join(out), "".join(err), status
 
-    def _ls_line(self, name: str, path: str) -> str:
+    def _ls_line(self, name: str, path: str, link: str | None = None) -> str:
         stamp = time.strftime("%b %e %H:%M", time.gmtime(self.boot_time))
+        if link:
+            return f"lrwxrwxrwx  1 root root {len(link):>4} {stamp} {name} -> {link}\n"
         if self.fs.is_dir(path) or name in {".", ".."}:
             return f"drwxr-xr-x  2 root root 4096 {stamp} {name}\n"
         size = len(self.fs.read(path) or "")
@@ -610,44 +988,59 @@ class FakeShell:
         stamp = time.strftime("%Y-%m-%d %H:%M", time.gmtime())
         return f"{self.username:<8} pts/0        {stamp} ({self.client_ip})\n", "", 0
 
+    def _mem(self) -> tuple[int, int, int, int, int]:
+        """total, used, free, cache, available in KiB, consistent with /proc/meminfo."""
+        total = self.m.mem_kb
+        used = min(total // 4, 1_884_084) if not self.troll else 5_884_084
+        cache = min(total // 5, 3_940_200)
+        return total, used, total - used - cache, cache, total - used
+
+    @staticmethod
+    def _human(kib: int) -> str:
+        for unit, size in (("Ti", 1024 ** 3), ("Gi", 1024 ** 2), ("Mi", 1024)):
+            if kib >= size:
+                value = kib / size
+                return f"{value:.1f}{unit}" if value < 10 else f"{value:.0f}{unit}"
+        return f"{kib}Ki"
+
     def _free(self, args: list[str], stdin: str) -> Result:
         header = ("               total        used        free      shared  buff/cache"
                   "   available\n")
-        total = MEM_TOTAL_KB
-        used, cache = 5_884_084, 3_940_200
-        free = total - used - cache
-        avail = total - used
+        total, used, free, cache, avail = self._mem()
         if "-h" in args:
-            return (header + "Mem:           503Gi       5.6Gi       494Gi       4.0Mi       3.8Gi"
-                    "       498Gi\nSwap:             0B          0B          0B\n", "", 0)
+            row = [self._human(n) for n in (total, used, free, 4096, cache, avail)]
+            return (header + "Mem:   " + "".join(f"{n:>12}" for n in row)
+                    + "\nSwap:             0B          0B          0B\n", "", 0)
         div = 1024 * 1024 if "-g" in args else 1024 if "-m" in args else 1
         row = [n // div for n in (total, used, free, 4096, cache, avail)]
         return (header + "Mem:   " + "".join(f"{n:>12}" for n in row)
                 + "\nSwap:  " + "".join(f"{0:>12}" for _ in range(3)) + "\n", "", 0)
 
     def _df(self, args: list[str], stdin: str) -> Result:
+        shm = self._human(self.m.mem_kb // 2).replace("i", "")
         return ("Filesystem      Size  Used Avail Use% Mounted on\n"
                 "tmpfs           392M  1.1M  391M   1% /run\n"
                 "/dev/sda1        39G  9.1G   30G  24% /\n"
-                "tmpfs           252G     0  252G   0% /dev/shm\n"
-                "/dev/nvme1n1    3.5T   41G  3.5T   2% /data\n"
-                "tmpfs           5.0M     0  5.0M   0% /run/lock\n"
-                "/dev/sda15      105M  6.1M   99M   6% /boot/efi\n", "", 0)
+                f"tmpfs          {shm:>5}     0 {shm:>5}   0% /dev/shm\n"
+                + ("/dev/nvme1n1    3.5T   41G  3.5T   2% /data\n" if self.m.data_disk else "")
+                + "tmpfs           5.0M     0  5.0M   0% /run/lock\n"
+                "/dev/sda15      105M  6.1M   99M   6% /boot/efi\n"
+                "tmpfs           392M  4.0K  392M   1% /run/user/0\n", "", 0)
 
     def _lscpu(self, args: list[str], stdin: str) -> Result:
+        m = self.m
         return (f"Architecture:            {ARCH}\n  CPU op-mode(s):        32-bit, 64-bit\n"
                 "  Address sizes:         46 bits physical, 48 bits virtual\n"
                 "  Byte Order:            Little Endian\n"
-                f"CPU(s):                  {CPU_CORES}\n"
-                f"  On-line CPU(s) list:   0-{CPU_CORES - 1}\n"
-                "Vendor ID:               AuthenticAMD\n"
-                f"  Model name:            {CPU_MODEL}\n"
-                f"    Thread(s) per core:  {CPU_THREADS_PER_CORE}\n"
-                f"    Core(s) per socket:  {CPU_CORES_PER_SOCKET}\n"
-                f"    Socket(s):           {CPU_SOCKETS}\n"
+                f"CPU(s):                  {m.cpus}\n"
+                f"  On-line CPU(s) list:   0-{m.cpus - 1}\n"
+                f"Vendor ID:               {m.vendor}\n"
+                f"  Model name:            {m.cpu_model}\n"
+                f"    Thread(s) per core:  {m.threads_per_core}\n"
+                f"    Core(s) per socket:  {m.cores_per_socket}\n"
+                f"    Socket(s):           {m.sockets}\n"
                 "Virtualization features:\n  Hypervisor vendor:     KVM\n"
                 "  Virtualization type:   full\n", "", 0)
-
     def _ifconfig(self, args: list[str], stdin: str) -> Result:
         return ("eth0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu 1500\n"
                 "        inet 10.0.0.12  netmask 255.255.255.0  broadcast 10.0.0.255\n"
@@ -671,36 +1064,42 @@ class FakeShell:
                 "", 0)
 
     def _ps(self, args: list[str], stdin: str) -> Result:
+        flags = "".join(a.lstrip("-") for a in args)
+        me = {"pid": random.randint(self.session_pid + 30, self.session_pid + 900),
+              "user": self.username, "cmd": "ps " + " ".join(args), "vsz": 10_072, "rss": 1_568,
+              "stat": "R+", "tty": "pts/0", "start": time.strftime("%H:%M", time.gmtime()),
+              "kernel": False}
+        procs = [*self.processes, me]
+        if not ({"a", "e", "x", "A"} & set(flags)):  # plain "ps": this terminal only
+            mine = [p for p in procs if p["tty"] == "pts/0"]
+            return ("    PID TTY          TIME CMD\n" + "".join(
+                f"{p['pid']:>7} pts/0    00:00:00 {p['cmd'].split()[0].lstrip('-')}\n"
+                for p in mine), "", 0)
+        if "f" in flags or ("e" in flags and "u" not in flags and "x" not in flags):
+            return ("UID          PID    PPID  C STIME TTY          TIME CMD\n" + "".join(
+                f"{p['user']:<8} {p['pid']:>7} "
+                f"{(0 if p['pid'] == 1 else 2 if p['kernel'] else 1):>7}"
+                f"  0 {p['start']:<5} {p['tty']:<8} 00:00:00 {p['cmd']}\n" for p in procs),
+                "", 0)
+        total = self.m.mem_kb
         return ("USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND\n"
-                "root           1  0.0  0.2 167744 11392 ?        Ss   Nov20   0:12 /sbin/init\n"
-                "root         412  0.0  0.1  15432  7044 ?        Ss   Nov20   0:00 sshd: "
-                "/usr/sbin/sshd -D [listener] 0 of 10-100 startups\n"
-                "root         501  0.0  0.0   6896  2944 ?        Ss   Nov20   0:01 /usr/sbin/cron"
-                " -f -P\n"
-                "syslog       503  0.0  0.1 222400  5400 ?        Ssl  Nov20   0:03 "
-                "/usr/sbin/rsyslogd -n -iNONE\n"
-                "root         688  0.0  0.4 109740 19388 ?        Ssl  Nov20   0:00 /usr/bin/"
-                "python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown\n"
-                f"root        {random.randint(20000, 30000)}  0.0  0.1  17180  9960 ?        Ss"
-                "   10:12   0:00 sshd: root@pts/0\n"
-                f"root        {random.randint(30000, 40000)}  0.0  0.1   8916  5444 pts/0    Ss"
-                "   10:12   0:00 -bash\n"
-                f"root        {random.randint(40000, 50000)}  0.0  0.0  10072  1568 pts/0    R+"
-                "   10:12   0:00 ps aux\n", "", 0)
+                + "".join(
+                    f"{p['user']:<8} {p['pid']:>7}  0.0 {100 * p['rss'] / total:4.1f} "
+                    f"{p['vsz']:>6} {p['rss']:>5} {p['tty']:<8} {p['stat']:<4} "
+                    f"{p['start']:<5}   0:00 {p['cmd']}\n" for p in procs), "", 0)
 
     def _top(self, args: list[str], stdin: str) -> Result:
         now, days, minutes = self._uptime_parts()
+        total, used, free, cache, avail = self._mem()
+        n = len(self.processes) + 1
         return (f"top - {now} up {days} days, {minutes // 60}:{minutes % 60:02d},  1 user,  "
                 "load average: 0.08, 0.03, 0.01\n"
-                "Tasks: 1043 total,   1 running, 1042 sleeping,   0 stopped,   0 zombie\n"
+                f"Tasks: {n} total,   1 running, {n - 1} sleeping,   0 stopped,   0 zombie\n"
                 "%Cpu(s):  0.3 us,  0.2 sy,  0.0 ni, 99.5 id,  0.0 wa,  0.0 hi,  0.0 si\n"
-                f"MiB Mem : {MEM_TOTAL_KB / 1024:9.1f} total, "
-                f"{MEM_TOTAL_KB / 1024 - 9594.0:9.1f} free,"
-                "   5746.2 used,   3847.8 buff/cache\n"
+                f"MiB Mem : {total / 1024:9.1f} total, {free / 1024:9.1f} free, "
+                f"{used / 1024:9.1f} used, {cache / 1024:9.1f} buff/cache\n"
                 f"MiB Swap:      0.0 total,      0.0 free,      0.0 used. "
-                f"{MEM_TOTAL_KB / 1024 - 5746.2:9.1f} avail Mem\n",
-                "", 0)
-
+                f"{avail / 1024:9.1f} avail Mem\n", "", 0)
     def _history(self, args: list[str], stdin: str) -> Result:
         if "-c" in args:
             self.history.clear()
@@ -719,15 +1118,172 @@ class FakeShell:
                 self.env[name] = value
         return "", "", 0
 
-    def _which(self, args: list[str], stdin: str) -> Result:
+    def _where(self, name: str) -> str | None:
+        """The path a command would run from, or None when it is not installed."""
+        if "/" in name:
+            if self.fs.is_file(self._path(name)):
+                return name
+            base = name.rsplit("/", 1)[-1]
+            return name if self.troll and base in self.commands else None
+        for directory in ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin"):
+            if self.fs.is_file(f"{directory}/{name}"):
+                return f"{directory}/{name}"
+        if self.troll and name in self.commands and name not in _BUILTINS:
+            return f"/usr/bin/{name}"
+        return None
+
+    def _which(self, args: list[str], stdin: str, style: str = "which") -> Result:
         names = [a for a in args if not a.startswith("-")]
         out, status = [], 0
         for name in names:
-            if name in self.commands:
-                out.append(f"/usr/bin/{name}\n")
+            path = self._where(name)
+            if style == "type":
+                if name in _BUILTINS:
+                    out.append(f"{name} is a shell builtin\n")
+                elif path:
+                    out.append(f"{name} is {path}\n")
+                else:
+                    status = 1
+                    out.append(f"-bash: type: {name}: not found\n")
+            elif name in _BUILTINS and style == "command":
+                out.append(f"{name}\n")
+            elif path:
+                out.append(f"{path}\n")
             else:
                 status = 1
         return "".join(out), "", status
+
+    def _test(self, args: list[str], stdin: str) -> Result:
+        if args and args[-1] in {"]", "]]"}:
+            args = args[:-1]
+        return "", "", 0 if self._test_expr(list(args)) else 1
+
+    def _test_expr(self, args: list[str]) -> bool:
+        for joiner in ("-o", "||", "-a", "&&"):
+            if joiner in args:
+                i = args.index(joiner)
+                left, right = self._test_expr(args[:i]), self._test_expr(args[i + 1:])
+                return (left or right) if joiner in {"-o", "||"} else (left and right)
+        if args and args[0] == "!":
+            return not self._test_expr(args[1:])
+        if not args:
+            return False
+        if len(args) == 1:
+            return args[0] != ""
+        if len(args) == 2:
+            op, value = args
+            path = self._path(value) if value else ""
+            checks = {
+                "-z": lambda: value == "", "-n": lambda: value != "",
+                "-e": lambda: self.fs.exists(path), "-a": lambda: self.fs.exists(path),
+                "-f": lambda: self.fs.is_file(path), "-d": lambda: self.fs.is_dir(path),
+                "-s": lambda: bool(self.fs.read(path)) or self.fs.is_dir(path),
+                "-r": lambda: self.fs.exists(path), "-w": lambda: self.fs.exists(path)
+                and (self.is_root or path.startswith(("/tmp", self.home))),
+                "-x": lambda: self.fs.is_dir(path) or path.startswith(
+                    ("/usr/bin", "/usr/sbin", "/bin", "/sbin")) or path in self.fs.modes,
+                "-L": lambda: value in {"/bin", "/sbin", "/lib", "/lib64"},
+                "-h": lambda: value in {"/bin", "/sbin", "/lib", "/lib64"},
+            }
+            return checks.get(op, lambda: False)()
+        a, op, b = args[0], args[1], args[2]
+        if op in {"=", "=="}:
+            return a == b
+        if op == "!=":
+            return a != b
+        try:
+            x, y = int(a), int(b)
+        except ValueError:
+            return False
+        return {"-eq": x == y, "-ne": x != y, "-lt": x < y, "-le": x <= y, "-gt": x > y,
+                "-ge": x >= y}.get(op, False)
+
+    def _find(self, args: list[str], stdin: str) -> Result:
+        roots: list[str] = []
+        i = 0
+        while i < len(args) and not args[i].startswith(("-", "(", "!")):
+            roots.append(args[i])
+            i += 1
+        roots = roots or ["."]
+        max_depth = min_depth = None
+        kind = name = iname = None
+        perm_suid = xdev = False
+        while i < len(args):
+            arg = args[i]
+            value = args[i + 1] if i + 1 < len(args) else ""
+            if arg == "-maxdepth":
+                max_depth, i = int(value) if value.isdigit() else None, i + 1
+            elif arg == "-mindepth":
+                min_depth, i = int(value) if value.isdigit() else None, i + 1
+            elif arg == "-type":
+                kind, i = value, i + 1
+            elif arg == "-name":
+                name, i = value, i + 1
+            elif arg == "-iname":
+                iname, i = value.lower(), i + 1
+            elif arg == "-perm":
+                perm_suid, i = "4000" in value or "u=s" in value, i + 1
+            elif arg in {"-xdev", "-mount"}:
+                xdev = True
+            elif arg == "-exec":  # never run anything: skip to the terminator
+                while i < len(args) and args[i] not in {";", "\\;", "+"}:
+                    i += 1
+            elif arg in {"-user", "-group", "-size", "-mtime", "-newer", "-path", "-mmin",
+                         "-regex", "-printf", "-uid", "-atime", "-ctime"}:
+                i += 1
+            i += 1
+        suid = {"/usr/bin/sudo", "/usr/bin/passwd", "/usr/bin/su", "/usr/bin/mount",
+                "/usr/bin/umount", "/usr/bin/chsh", "/usr/bin/chfn", "/usr/bin/gpasswd",
+                "/usr/bin/newgrp", "/usr/bin/fusermount3"}
+        skip = {"/proc", "/sys", "/dev", "/run"} if xdev else set()
+        out, err, status = [], [], 0
+        for raw in roots:
+            top = self._path(raw)
+            if not self.fs.exists(top):
+                err.append(f"find: ‘{raw}’: No such file or directory\n")
+                status = 1
+                continue
+            for path, is_dir, depth in self.fs.walk(top, max_depth):
+                if depth and path in skip:
+                    continue
+                if any(path.startswith(s + "/") for s in skip) and top not in skip:
+                    continue
+                if min_depth is not None and depth < min_depth:
+                    continue
+                if kind == "f" and is_dir or kind == "d" and not is_dir:
+                    continue
+                base = posixpath.basename(path) or "/"
+                if name and not fnmatch.fnmatchcase(base, name):
+                    continue
+                if iname and not fnmatch.fnmatchcase(base.lower(), iname):
+                    continue
+                if perm_suid and path not in suid:
+                    continue
+                shown = raw.rstrip("/") + path[len(top.rstrip("/")):] if raw != "/" else path
+                out.append((shown or raw) + "\n")
+                if len(out) > 60_000:
+                    break
+        return "".join(out), "".join(err), status
+
+    def _stat(self, args: list[str], stdin: str) -> Result:
+        out, err, status = [], [], 0
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S.000000000 +0000", time.gmtime(self.boot_time))
+        for raw in (a for a in args if not a.startswith("-")):
+            path = self._path(raw)
+            if not self.fs.exists(path):
+                err.append(f"stat: cannot statx '{raw}': No such file or directory\n")
+                status = 1
+                continue
+            is_dir = self.fs.is_dir(path)
+            size = 4096 if is_dir else len(self.fs.read(path) or "")
+            out.append(f"  File: {raw}\n  Size: {size:<15} Blocks: {8 if size else 0:<10} "
+                       f"IO Block: 4096   {'directory' if is_dir else 'regular file'}\n"
+                       f"Device: 801h/2049d\tInode: {abs(hash(path)) % 4_000_000:<11} "
+                       f"Links: {2 if is_dir else 1}\nAccess: "
+                       f"({'0755/drwxr-xr-x' if is_dir else '0644/-rw-r--r--'})  "
+                       "Uid: (    0/    root)   Gid: (    0/    root)\n"
+                       f"Access: {stamp}\nModify: {stamp}\nChange: {stamp}\n Birth: -\n")
+        return "".join(out), "".join(err), status
 
     def _mkdir(self, args: list[str], stdin: str) -> Result:
         parents = any(a.startswith("-") and "p" in a for a in args)
@@ -825,14 +1381,19 @@ class FakeShell:
             if quiet:
                 continue
             host = url.split("://", 1)[-1].split("/", 1)[0]
-            stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+            start = time.time()
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(start))
+            done = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(start + seconds))
+            rate = f"{speed:.2f} KB/s" if speed < 1024 else f"{speed / 1024:.2f} MB/s"
+            ip = ".".join(str(b) for b in hashlib.md5(host.encode()).digest()[:4])
             err.append(
-                f"--{stamp}--  {url}\nConnecting to {host}... connected.\n"
+                f"--{stamp}--  {url}\nResolving {host} ({host})... {ip}\n"
+                f"Connecting to {host} ({host})|{ip}|:80... connected.\n"
                 "HTTP request sent, awaiting response... 200 OK\n"
                 f"Length: {size} ({size / 1024:.1f}K) [application/octet-stream]\n"
                 f"Saving to: ‘{name}’\n\n{name:<20}100%[===================>]  "
-                f"{size / 1024:6.2f}K  {speed:5.2f}KB/s    in {_duration(seconds)}\n\n"
-                f"{stamp} ({speed:.2f} KB/s) - ‘{name}’ saved [{size}/{size}]\n\n"
+                f"{size / 1024:6.2f}K  {rate:>10}    in {_duration(seconds)}\n\n"
+                f"{done} ({rate}) - ‘{name}’ saved [{size}/{size}]\n\n"
             )
         return "", "".join(err), 0
 
@@ -960,41 +1521,30 @@ class FakeShell:
         return "".join(lines[-count:] if count else []), "", 0
 
     def _awk(self, args: list[str], stdin: str) -> Result:
-        sep, program, files = None, None, []
+        sep, program, files, assigns = None, None, [], {}
         i = 0
         while i < len(args):
             arg = args[i]
             if arg == "-F" and i + 1 < len(args):
-                sep = args[i + 1]
-                i += 1
+                sep, i = args[i + 1], i + 1
             elif arg.startswith("-F"):
                 sep = arg[2:]
+            elif arg == "-v" and i + 1 < len(args):
+                name, _, value = args[i + 1].partition("=")
+                assigns[name] = value
+                i += 1
             elif program is None:
                 program = arg
             else:
                 files.append(arg)
             i += 1
-        text = self._input(files, stdin)
-        match = re.search(r"print\s+([^};]*)", program or "")
-        if not match:
-            return text, "", 0
-        fields = [f.strip() for f in re.split(r"[,\s]+", match.group(1)) if f.strip()]
-        out = []
-        for line in text.splitlines():
-            cols = line.split(sep) if sep else line.split()
-            values = []
-            for field in fields:
-                if field == "$0":
-                    values.append(line)
-                elif re.fullmatch(r"\$\d+", field):
-                    n = int(field[1:])
-                    values.append(cols[n - 1] if 0 < n <= len(cols) else "")
-                elif field == "$NF":
-                    values.append(cols[-1] if cols else "")
-                elif field.startswith('"') and field.endswith('"'):
-                    values.append(field[1:-1])
-            out.append(" ".join(values) + "\n")
-        return "".join(out), "", 0
+        if program is None:
+            return "", ("usage: awk [-F value] [-v var=value] [--] 'program text' "
+                        "[file ...]\n"), 2
+        missing = [f for f in files if not self.fs.is_file(self._path(f))]
+        if missing:
+            return "", f"awk: cannot open {missing[0]} (No such file or directory)\n", 2
+        return run_awk(program, self._input(files, stdin), sep, assigns)
 
     def _cut(self, args: list[str], stdin: str) -> Result:
         sep, fields, files = "\t", "1", []
@@ -1097,7 +1647,7 @@ class FakeShell:
     def _lspci(self, args: list[str], stdin: str) -> Result:
         gpus = "".join(
             f"{0x41 + i * 0x20:02x}:00.0 3D controller: NVIDIA Corporation GA100 "
-            "[A100 SXM4 80GB] (rev a1)\n" for i in range(GPU_COUNT)
+            "[A100 SXM4 80GB] (rev a1)\n" for i in range(self.m.gpus)
         )
         return ("00:00.0 Host bridge: Intel Corporation 440FX - 82441FX PMC [Natoma] (rev 02)\n"
                 "00:02.0 VGA compatible controller: Cirrus Logic GD 5446\n"
@@ -1106,15 +1656,17 @@ class FakeShell:
                 + gpus, "", 0)
 
     def _nvidia_smi(self, args: list[str], stdin: str) -> Result:
+        if not self.m.gpus:
+            return self._run_unknown("nvidia-smi")
         if "-L" in args:
-            return "".join(f"GPU {i}: {GPU_MODEL} (UUID: GPU-{hashlib.md5(str(i).encode()).hexdigest()[:8]}-7c1e-4f2a-9b1d-{i:012d})\n"  # noqa: E501
-                           for i in range(GPU_COUNT)), "", 0
+            return "".join(f"GPU {i}: {self.m.gpu_model} (UUID: GPU-{hashlib.md5(str(i).encode()).hexdigest()[:8]}-7c1e-4f2a-9b1d-{i:012d})\n"  # noqa: E501
+                           for i in range(self.m.gpus)), "", 0
         rows = "".join(
             f"|   {i}  {'NVIDIA A100-SXM...':<20} On   | 00000000:{0x41 + i * 0x20:02X}:00.0 Off |"
             "                    0 |\n"
             f"| N/A   {31 + i}C    P0    {58 + i}W / 400W |      4MiB / 81920MiB |      0%      Default |\n"  # noqa: E501
             "+-------------------------------+----------------------+----------------------+\n"
-            for i in range(GPU_COUNT)
+            for i in range(self.m.gpus)
         )
         stamp = time.strftime("%a %b %e %H:%M:%S %Y", time.gmtime())
         return (f"{stamp}\n"
@@ -1138,8 +1690,8 @@ class FakeShell:
             f" * LIBS         libuv/1.44.2 OpenSSL/3.0.2 hwloc/2.9.0\n"
             f" * HUGE PAGES   supported\n"
             f" * 1GB PAGES    disabled\n"
-            f" * CPU          {CPU_MODEL} ({CPU_SOCKETS}) 64-bit AES\n"
-            f"                L2:32.0 MB L3:512.0 MB {CPU_CORES // 2}C/{CPU_CORES}T NUMA:2\n"
+            f" * CPU          {self.m.cpu_model} ({self.m.sockets}) 64-bit AES\n"
+            f"                L2:32.0 MB L3:512.0 MB {self.m.cpus // 2}C/{self.m.cpus}T NUMA:2\n"
             f" * MEMORY       5.6/503.8 GB (1%)\n"
             f" * DONATE       1%\n"
             f" * POOL #1      {pool} algo auto\n"
