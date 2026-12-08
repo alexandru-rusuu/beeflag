@@ -56,14 +56,14 @@ Each phase is one branch and one pull request.
 - [x] Repository, license, README, this plan
 
 ### Phase 1: sensors, `feat/sensors`
-- [ ] SSH server that answers with a stock Ubuntu OpenSSH banner and a persistent host key
-- [ ] Record every password and public-key login attempt, and the client's SSH version
-- [ ] Configurable login policy: weak credentials "succeed", the rest fail
-- [ ] Fake shell: about 40 commands, a fake filesystem, `cd`, pipes and `;` / `&&` chains
-- [ ] Record `exec` requests, tunnel (`direct-tcpip`) attempts and downloaded URLs
-- [ ] HTTP server with bait pages: `/.env`, `/.git/config`, `/wp-login.php`, `/phpmyadmin/`, …
-- [ ] Tag requests and commands (recon, download, persistence, miner, log4shell, …)
-- [ ] SQLite store and unit tests, plus an end-to-end SSH test
+- [x] SSH server that answers with a stock Ubuntu OpenSSH banner and a persistent host key
+- [x] Record every password and public-key login attempt, and the client's SSH version
+- [x] Configurable login policy: weak credentials "succeed", the rest fail
+- [x] Fake shell: about 40 commands, a fake filesystem, `cd`, pipes and `;` / `&&` chains
+- [x] Record `exec` requests, tunnel (`direct-tcpip`) attempts and downloaded URLs
+- [x] HTTP server with bait pages: `/.env`, `/.git/config`, `/wp-login.php`, `/phpmyadmin/`, …
+- [x] Tag requests and commands (recon, download, persistence, miner, log4shell, …)
+- [x] SQLite store and unit tests, plus an end-to-end SSH test
 
 ### Phase 2: API and data, `feat/api`
 - [ ] FastAPI REST API: overview, timeline, map, credentials, commands, HTTP, sessions, IPs, logs
