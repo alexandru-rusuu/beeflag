@@ -1,5 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <path d="M32 4 56 18v28L32 60 8 46V18z" fill="#1c1917" stroke="#f5b301" stroke-width="4" stroke-linejoin="round"/>
-  <path d="M24 47V17" stroke="#f5b301" stroke-width="4" stroke-linecap="round"/>
-  <path d="M24 18h18l-5 7 5 7H24z" fill="#f5b301"/>
+  <defs>
+    <linearGradient id="honey" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd25e"/>
+      <stop offset="1" stop-color="#f5a301"/>
+    </linearGradient>
+    <clipPath id="level"><rect x="0" y="31" width="64" height="33"/></clipPath>
+  </defs>
+  <path d="M20.11 21.6 29.11 26.8v10.4l-9 5.2-9.01-5.2V26.8z" stroke="#f5b301" stroke-width="3.2" stroke-linejoin="round"/>
+  <path d="M43.89 21.6 52.9 26.8v10.4l-9.01 5.2-9-5.2V26.8z" stroke="#f5b301" stroke-width="3.2" stroke-linejoin="round"/>
+  <path d="M43.89 24.1 50.73 28.05v7.9l-6.84 3.95-6.84-3.95v-7.9z" fill="url(#honey)" clip-path="url(#level)"/>
 </svg>

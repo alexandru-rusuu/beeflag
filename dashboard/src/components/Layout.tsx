@@ -25,9 +25,18 @@ const NAV: { to: string; label: string; icon: LucideIcon }[] = [
 function Logo() {
   return (
     <svg viewBox="0 0 64 64" className="size-8" aria-hidden>
-      <path d="M32 4 56 18v28L32 60 8 46V18z" fill="#1c1917" stroke="#f5b301" strokeWidth="4" strokeLinejoin="round" />
-      <path d="M24 47V17" stroke="#f5b301" strokeWidth="4" strokeLinecap="round" />
-      <path d="M24 18h18l-5 7 5 7H24z" fill="#f5b301" />
+      <defs>
+        <linearGradient id="logo-honey" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor="#ffd25e" />
+          <stop offset="1" stopColor="#f5a301" />
+        </linearGradient>
+        <clipPath id="logo-level">
+          <rect x="0" y="31" width="64" height="33" />
+        </clipPath>
+      </defs>
+      <path d="M20.11 21.6 29.11 26.8v10.4l-9 5.2-9.01-5.2V26.8z" fill="none" stroke="#f5b301" strokeWidth="3.2" strokeLinejoin="round" />
+      <path d="M43.89 21.6 52.9 26.8v10.4l-9.01 5.2-9-5.2V26.8z" fill="none" stroke="#f5b301" strokeWidth="3.2" strokeLinejoin="round" />
+      <path d="M43.89 24.1 50.73 28.05v7.9l-6.84 3.95-6.84-3.95v-7.9z" fill="url(#logo-honey)" clipPath="url(#logo-level)" />
     </svg>
   );
 }
