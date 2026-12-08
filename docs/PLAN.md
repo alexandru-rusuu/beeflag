@@ -66,11 +66,11 @@ Each phase is one branch and one pull request.
 - [x] SQLite store and unit tests, plus an end-to-end SSH test
 
 ### Phase 2: API and data, `feat/api`
-- [ ] FastAPI REST API: overview, timeline, map, credentials, commands, HTTP, sessions, IPs, logs
-- [ ] Live event stream with Server-Sent Events
-- [ ] GeoIP and ASN enrichment with DB-IP Lite, downloaded automatically every month
-- [ ] Attack simulator that fills the database with realistic demo data (TEST-NET IPs only)
-- [ ] Plain-text blocklist export
+- [x] FastAPI REST API: overview, timeline, map, credentials, commands, HTTP, sessions, IPs, logs
+- [x] Live event stream with Server-Sent Events
+- [x] GeoIP and ASN enrichment with DB-IP Lite, downloaded automatically every month
+- [x] Attack simulator that fills the database with realistic demo data (TEST-NET IPs only)
+- [x] Plain-text blocklist export
 
 ### Phase 3: dashboard, `feat/dashboard`
 - [ ] Overview: KPIs, attack timeline, world map, top countries, credentials, weekly heatmap
