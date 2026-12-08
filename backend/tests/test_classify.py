@@ -28,3 +28,9 @@ def test_http_tags():
     assert "scanner" in classify_http("GET", "/", user_agent="Mozilla/5.0 zgrab/0.x")
     assert "no-user-agent" in classify_http("GET", "/")
     assert classify_http("GET", "/", user_agent="Mozilla/5.0") == []
+
+
+def test_reading_passwd_is_not_a_credential_change():
+    assert "credential-change" not in classify_command("cat /etc/passwd | wc -l")
+    assert "credential-change" in classify_command("echo 'root:x' | chpasswd")
+    assert "credential-change" in classify_command("useradd -m backup && passwd backup")

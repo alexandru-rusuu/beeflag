@@ -11,6 +11,8 @@ RECON_COMMANDS = {
     "df", "ifconfig", "ip", "lspci", "lsblk", "dmidecode", "getconf", "ps", "top", "env",
     "printenv", "last", "lastlog", "arch", "netstat", "ss", "groups", "locale", "lsb_release",
 }
+# run as programs, not read as files: "cat /etc/passwd" is recon, "passwd" is not
+CREDENTIAL_COMMANDS = {"passwd", "chpasswd", "usermod", "useradd", "adduser"}
 DOWNLOAD_COMMANDS = {"wget", "curl", "tftp", "ftpget", "scp", "lwp-download", "fetch"}
 
 # Probes that only make sense for telling a honeypot from a real box: counting files, /proc
@@ -33,7 +35,6 @@ _COMMAND_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("miner", re.compile(
         r"xmrig|minerd|cpuminer|stratum\+tcp|nicehash|monero|c3pool|supportxmr|nanopool|"
         r"moneroocean|xmr", re.I)),
-    ("credential-change", re.compile(r"\b(passwd|chpasswd|usermod|useradd|adduser)\b")),
     ("cleanup", re.compile(
         r"history\s+-c|unset\s+HISTFILE|HISTFILE=/dev/null|rm\s+-rf?\s+\S*\.bash_history|"
         r">\s*/var/log|rm\s+-rf?\s+/var/log", re.I)),
@@ -71,6 +72,8 @@ def classify_command(command: str) -> list[str]:
         tags.append("recon")
     if heads & DOWNLOAD_COMMANDS or URL_RE.search(command):
         tags.append("download")
+    if heads & CREDENTIAL_COMMANDS:
+        tags.append("credential-change")
     for tag, pattern in _COMMAND_RULES:
         if tag not in tags and pattern.search(command):
             tags.append(tag)
