@@ -9,6 +9,7 @@ next steps of the attack.
 from __future__ import annotations
 
 import ast
+import base64
 import fnmatch
 import hashlib
 import posixpath
@@ -21,6 +22,7 @@ from collections.abc import Callable
 from ..honeytokens import Honeytokens
 from .fake_awk import run_awk
 from .fake_fs import ARCH, DREAM, KERNEL_RELEASE, KERNEL_VERSION, STEALTH, FakeFS, Machine
+from .fake_sed import SedError, run_sed
 
 Result = tuple[str, str, int]  # stdout, stderr, exit status
 
@@ -29,9 +31,9 @@ _SIMPLE_ESCAPES = {
     "n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b", "f": "\f",
     "v": "\v", "\\": "\\",
 }
-_VAR = re.compile(r"\$\{(\w+)\}|\$(\w+|\?|\$)")
-_SUBST = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
-_ARITH = re.compile(r"\$\(\(([^()]*(?:\([^()]*\)[^()]*)*)\)\)")
+_VAR = re.compile(r"\$\{(#?)(\w+)(?::?-([^}]*))?\}|\$(\w+|\?|\$|#)")
+_ASSIGN_END = re.compile(r"(?:^|[\s;&|(])[A-Za-z_]\w*=$")
+_UNQUOTED_SPECIAL = re.compile(r"([\\'\"|&;<>()`$*?\[\]{}])")
 _ARITH_OK = re.compile(r"[\d\s+\-*/%()<>=!&|^~?:]*")
 _SYMLINKS = {"/bin": "usr/bin", "/sbin": "usr/sbin", "/lib": "usr/lib",
              "/lib32": "usr/lib32", "/lib64": "usr/lib64", "/libx32": "usr/libx32"}
@@ -72,7 +74,7 @@ _BUILTINS = {
     "read", "kill", "ulimit", "umask", "wait", "trap", "shopt", "disown", "jobs", "bg", "fg",
     "hash", "help", "let", "local", "declare", "eval", "exec", "times", ":",
 }
-_KEYWORDS = {"if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done"}
+_KEYWORDS = {"if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "}"}
 MAX_LOOP = 200  # iterations per loop, so "while true" cannot hang the session
 _WIPE_TARGETS = {"/", "/*", "/.", "/..", "/bin", "/etc", "/usr", "/var", "/home", "/root", "/boot"}
 
@@ -96,32 +98,28 @@ def unescape(text: str) -> str:
     return _ESCAPES.sub(replace, text)
 
 
-def _outside_single_quotes(text: str, fn: Callable[[str], str]) -> str:
-    """Apply ``fn`` to every part of ``text`` that is not inside single quotes."""
-    out: list[str] = []
-    buf: list[str] = []
-    in_double = False
-    i = 0
+def _closing(text: str, start: int) -> int | None:
+    """Index of the ")" matching the "(" at ``text[start]``, honouring quotes; or None."""
+    depth, i, quote = 0, start, None
     while i < len(text):
         c = text[i]
-        if c == "'" and not in_double:
-            end = text.find("'", i + 1)
-            end = len(text) - 1 if end == -1 else end
-            out.append(fn("".join(buf)))
-            out.append(text[i : end + 1])
-            buf = []
-            i = end + 1
-            continue
-        if c == '"':
-            in_double = not in_double
-        if c == "\\" and i + 1 < len(text):
-            buf.append(text[i : i + 2])
-            i += 2
-            continue
-        buf.append(c)
+        if quote:
+            if c == quote:
+                quote = None
+            elif c == "\\" and quote == '"':
+                i += 1
+        elif c in "'\"":
+            quote = c
+        elif c == "\\":
+            i += 1
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i
         i += 1
-    out.append(fn("".join(buf)))
-    return "".join(out)
+    return None
 
 
 def _split_unquoted(text: str, separators: tuple[str, ...]) -> list[tuple[str | None, str]]:
@@ -202,7 +200,7 @@ def _split_keywords(parts: list[tuple[str | None, str]]) -> list[tuple[str | Non
         rest = text.strip()
         while True:
             word, _, tail = rest.partition(" ")
-            if word in {"then", "do", "else"} and tail.strip():
+            if word in {"then", "do", "else", "{"} and tail.strip():
                 out.append((op, word))
                 op, rest = None, tail.strip()
                 continue
@@ -249,6 +247,14 @@ class _Parse:
                 words = words.strip()
                 words = words[2:].strip() if words.startswith("in") else ""
                 items.append((op, ("for", var, words, self._do_body())))
+            elif word == "{":
+                self.i += 1
+                body = self.block({"}"})
+                redirects = ""
+                if self.word() == "}":
+                    redirects = self.parts[self.i][1].strip()[1:].strip()
+                    self.i += 1
+                items.append((op, ("group", body, redirects)))
             elif word in _KEYWORDS:  # stray keyword: bash says it is a syntax error
                 self.i += 1
                 items.append((op, ("error", word)))
@@ -589,32 +595,98 @@ class FakeShell:
                 out, status = self._exec(body)
                 output.append(out)
             return "".join(output), status
+        if kind == "group":
+            out, status = self._exec(node[1])
+            if node[2]:
+                _, redirects = self._parse_redirects(tokenize(self._substitute(node[2])))
+                out, err, _ = self._apply_redirects(out, "", status, redirects)
+                out = err + out
+            return out, status
         return f"-bash: syntax error near unexpected token `{node[1]}'\n", 2
 
     # -- parsing ---------------------------------------------------------------------------
 
     def _substitute(self, line: str) -> str:
+        """Expand $(...), `...`, $((...)), variables and ~ the way bash would."""
         if self._depth > self.MAX_DEPTH:
             return line
+        out: list[str] = []
+        i, n, dq = 0, len(line), False
 
-        def command(match: re.Match[str]) -> str:
-            inner = match.group(1) if match.group(1) is not None else match.group(2)
-            out, _ = self.run(inner)
-            return out.rstrip("\n")
+        def insert(value: str) -> None:
+            if dq:
+                out.append(value.replace("\\", "\\\\").replace('"', '\\"'))
+            elif _ASSIGN_END.search("".join(out[-64:])):
+                out.append(shlex.quote(value))
+            else:  # unquoted: word splitting, nothing in it is shell syntax any more
+                out.append(_UNQUOTED_SPECIAL.sub(r"\\\1", " ".join(value.split())))
 
-        def variable(match: re.Match[str]) -> str:
-            name = match.group(1) or match.group(2)
-            if name == "?":
-                return str(self.last_status)
-            if name == "$":
-                return str(random.randint(1000, 30000))
-            return self.env.get(name, "")
+        while i < n:
+            c = line[i]
+            if c == "'" and not dq:
+                end = line.find("'", i + 1)
+                end = n - 1 if end == -1 else end
+                out.append(line[i:end + 1])
+                i = end + 1
+            elif c == "\\" and i + 1 < n:
+                out.append(line[i:i + 2])
+                i += 2
+            elif c == '"':
+                dq = not dq
+                out.append(c)
+                i += 1
+            elif line.startswith("$((", i):
+                inner = _closing(line, i + 2)
+                outer = _closing(line, i + 1)
+                if inner is not None and outer == inner + 1:
+                    out.append(_arith(self._substitute(line[i + 3:inner]), self.env))
+                    i = outer + 1
+                else:
+                    i = self._command_subst(line, i, outer, insert, out)
+            elif line.startswith("$(", i):
+                i = self._command_subst(line, i, _closing(line, i + 1), insert, out)
+            elif c == "`":
+                end = line.find("`", i + 1)
+                if end == -1:
+                    out.append(line[i:])
+                    break
+                insert(self.run(line[i + 1:end])[0].rstrip("\n"))
+                i = end + 1
+            elif c == "$" and (match := _VAR.match(line, i)):
+                insert(self._variable(match))
+                i = match.end()
+            elif (c == "~" and not dq and (i == 0 or line[i - 1] in " \t=:")
+                  and (i + 1 == n or line[i + 1] in "/ \t;|&)")):
+                out.append(self.home)
+                i += 1
+            else:
+                out.append(c)
+                i += 1
+        return "".join(out)
 
-        def arith(match: re.Match[str]) -> str:
-            return _arith(_SUBST.sub(command, match.group(1)), self.env)
+    def _command_subst(self, line: str, i: int, end: int | None,
+                       insert: Callable[[str], None], out: list[str]) -> int:
+        if end is None:  # unbalanced: leave it as typed
+            out.append(line[i:])
+            return len(line)
+        insert(self.run(line[i + 2:end])[0].rstrip("\n"))
+        return end + 1
 
-        return _outside_single_quotes(line, lambda part: _VAR.sub(
-            variable, _SUBST.sub(command, _ARITH.sub(arith, part))))
+    def _variable(self, match: re.Match[str]) -> str:
+        length, name, default, plain = match.groups()
+        name = name or plain
+        if name == "?":
+            return str(self.last_status)
+        if name == "$":
+            return str(random.randint(1000, 30000))
+        if name == "#":
+            return "0"
+        value = self.env.get(name, "")
+        if length:
+            return str(len(value))
+        if not value and default is not None:
+            return self._substitute(default)
+        return value
 
     def _run_pipeline(self, segment: str) -> tuple[str, int]:
         stdin, errors, status = "", [], 0
@@ -645,6 +717,10 @@ class FakeShell:
             args.pop(0)
             while args and args[0].startswith("-") and args[0] != "-v":
                 args.pop(0)
+        if redirects["net"]:
+            target = redirects["net"][0]
+            return "", ("-bash: connect: Connection refused\n"
+                        f"-bash: {target}: Connection refused\n"), 1
         if not args:
             return "", "", 0
 
@@ -664,14 +740,22 @@ class FakeShell:
 
     def _parse_redirects(self, tokens: list[str]) -> tuple[list[str], dict[str, list]]:
         args: list[str] = []
-        redirects: dict[str, list] = {"stdout": [], "stderr": [], "stdin": [], "merge": []}
+        redirects: dict[str, list] = {"stdout": [], "stderr": [], "stdin": [], "merge": [],
+                                      "net": []}
         i = 0
         while i < len(tokens):
             tok = tokens[i]
             fd = None
-            if tok in {"1", "2"} and i + 1 < len(tokens) and tokens[i + 1] in {">", ">>", ">&"}:
+            if tok.isdigit() and i + 1 < len(tokens) and tokens[i + 1] in {
+                    ">", ">>", ">&", "<", "<>", "<&"}:
                 fd, i = tok, i + 1
                 tok = tokens[i]
+            if fd not in {None, "0", "1", "2"} or tok in {"<>", "<&"}:
+                target = tokens[i + 1] if i + 1 < len(tokens) else ""
+                i += 2
+                if target.startswith(("/dev/tcp/", "/dev/udp/")):
+                    redirects["net"].append(target)
+                continue
             if tok in {">", ">>", "&>", "&>>", ">&"}:
                 target = tokens[i + 1] if i + 1 < len(tokens) else ""
                 i += 2
@@ -679,6 +763,8 @@ class FakeShell:
                 if tok == ">&":
                     if fd == "2" and target == "1":
                         redirects["merge"].append(True)
+                    elif target.isdigit() and target not in {"1", "2"}:
+                        redirects["stdout"].append(("/dev/null", False))
                     continue
                 if tok.startswith("&"):
                     redirects["stdout"].append((target, append))
@@ -797,6 +883,8 @@ class FakeShell:
             "head": self._head,
             "tail": self._tail,
             "awk": self._awk,
+            "sed": self._sed,
+            "base64": self._base64,
             "cut": self._cut,
             "sort": lambda a, s: ("".join(sorted(s.splitlines(keepends=True))), "", 0),
             "uniq": self._uniq,
@@ -1621,6 +1709,110 @@ class FakeShell:
         if missing:
             return "", f"awk: cannot open {missing[0]} (No such file or directory)\n", 2
         return run_awk(program, self._input(files, stdin), sep, assigns)
+
+    def _sed(self, args: list[str], stdin: str) -> Result:
+        scripts, files, quiet, extended, in_place = [], [], False, False, False
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg in {"-e", "--expression"} and i + 1 < len(args):
+                scripts.append(args[i + 1])
+                i += 1
+            elif arg.startswith("--expression="):
+                scripts.append(arg.split("=", 1)[1])
+            elif arg in {"-n", "--quiet", "--silent"}:
+                quiet = True
+            elif arg in {"-E", "-r", "--regexp-extended"}:
+                extended = True
+            elif arg.startswith("-i") or arg.startswith("--in-place"):
+                in_place = True
+            elif arg.startswith("-") and len(arg) > 1 and not scripts and not files:
+                quiet = quiet or "n" in arg
+                extended = extended or "E" in arg or "r" in arg
+                in_place = in_place or "i" in arg
+            elif not scripts:
+                scripts.append(arg)
+            else:
+                files.append(arg)
+            i += 1
+        if not scripts:
+            return "", ("Usage: sed [OPTION]... {script-only-if-no-other-script} "
+                        "[input-file]...\n"), 1
+        script = "\n".join(scripts)
+        errors = []
+        try:
+            if in_place:
+                if not files:
+                    return "", "sed: no input files\n", 1
+                for name in files:
+                    path = self._path(name)
+                    if not self.fs.is_file(path):
+                        errors.append(f"sed: can't read {name}: No such file or directory\n")
+                        continue
+                    self.fs.write(path, run_sed(script, self.fs.read(path) or "", quiet,
+                                                extended))
+                return "", "".join(errors), 2 if errors else 0
+            text = []
+            for name in files or ["-"]:
+                if name == "-":
+                    text.append(stdin)
+                elif self.fs.is_file(self._path(name)):
+                    text.append(self.fs.read(self._path(name)) or "")
+                else:
+                    errors.append(f"sed: can't read {name}: No such file or directory\n")
+            return (run_sed(script, "".join(text), quiet, extended), "".join(errors),
+                    2 if errors else 0)
+        except SedError as exc:
+            return "", f"sed: {exc}\n", 1
+
+    def _base64(self, args: list[str], stdin: str) -> Result:
+        decode, wrap, files = False, 76, []
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg in {"-d", "--decode", "-D"}:
+                decode = True
+            elif arg in {"-w", "--wrap"} and i + 1 < len(args):
+                wrap, i = int(args[i + 1]) if args[i + 1].isdigit() else 76, i + 1
+            elif arg.startswith("--wrap="):
+                wrap = int(arg[7:]) if arg[7:].isdigit() else 76
+            elif arg.startswith("-w") and arg[2:].isdigit():
+                wrap = int(arg[2:])
+            elif arg in {"-i", "--ignore-garbage"}:
+                pass
+            elif arg.startswith("-") and arg != "-" and not arg.startswith("--"):
+                decode = decode or "d" in arg
+            else:
+                files.append(arg)
+            i += 1
+        if len(files) > 1:
+            return "", (f"base64: extra operand ‘{files[1]}’\n"
+                        "Try 'base64 --help' for more information.\n"), 1
+        data = stdin
+        if files and files[0] != "-":
+            path = self._path(files[0])
+            if not self.fs.is_file(path):
+                return "", f"base64: {files[0]}: No such file or directory\n", 1
+            data = self.fs.read(path) or ""
+        if decode:
+            clean = "".join(data.split())
+            try:
+                raw = base64.b64decode(clean, validate=True)
+                return raw.decode("latin-1"), "", 0
+            except ValueError:
+                cut = len(clean) // 4 * 4
+                try:
+                    raw = base64.b64decode(clean[:cut])
+                except ValueError:
+                    raw = b""
+                return raw.decode("latin-1"), "base64: invalid input\n", 1
+        raw = data.encode("latin-1") if all(ord(ch) < 256 for ch in data) else data.encode()
+        encoded = base64.b64encode(raw).decode()
+        if not encoded:
+            return "", "", 0
+        if wrap:
+            encoded = "\n".join(encoded[k:k + wrap] for k in range(0, len(encoded), wrap))
+        return encoded + "\n", "", 0
 
     def _cut(self, args: list[str], stdin: str) -> Result:
         sep, fields, files, chars, only_delimited = "\t", "1", [], None, False
