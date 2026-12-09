@@ -25,7 +25,7 @@ _TOKEN = re.compile(r"""
   | (?P<num>\d+\.\d*|\.\d+|\d+)
   | (?P<str>"(?:[^"\\]|\\.)*")
   | (?P<name>[A-Za-z_]\w*)
-  | (?P<op>\+\+|--|\+=|-=|\*=|/=|%=|==|!=|<=|>=|&&|\|\||!~|[-+*/%<>!=~$(){}\[\],?:])
+  | (?P<op>\+\+|--|\+=|-=|\*=|%=|==|!=|<=|>=|&&|\|\||!~|[-+*%<>!=~$(){}\[\],?:])
   | (?P<re>/)
 """, re.X)
 
@@ -41,9 +41,10 @@ def _tokens(src: str) -> list[tuple[str, str]]:
         if kind == "re":
             # a slash starts a regex unless it follows something that ends a value
             prev = out[-1] if out else ("op", "(")
-            if prev[0] in {"num", "str", "name"} or prev[1] in {")", "]"}:
-                out.append(("op", "/"))
-                i = m.end()
+            if prev[0] in {"num", "str", "name"} or prev[1] in {")", "]", "$"}:
+                op = "/=" if src.startswith("/=", i) else "/"
+                out.append(("op", op))
+                i += len(op)
                 continue
             j = i + 1
             while j < len(src) and src[j] != "/":
