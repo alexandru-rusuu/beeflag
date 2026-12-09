@@ -359,6 +359,19 @@ class Store:
                 data={"path": path, "size": size, "sha256": sha256, "method": method},
             )
 
+    def record_ssh_note(
+        self, session_id: str, sensor: str, src_ip: str, src_port: int | None,
+        *, type_: str, message: str, data: dict, ts: float | None = None,
+    ) -> None:
+        """Something worth seeing in the timeline that is not a command (env, limits...)."""
+        ts = _ts(ts)
+        with self._lock, self.conn:
+            self._event(
+                self.conn.cursor(), ts=ts, sensor=sensor, protocol="ssh", type_=type_,
+                src_ip=src_ip, src_port=src_port, session_id=session_id,
+                message=_short(message, 200), data=data,
+            )
+
     def record_ssh_tunnel(
         self, session_id: str, sensor: str, src_ip: str, src_port: int | None,
         *, dest_host: str, dest_port: int, ts: float | None = None,

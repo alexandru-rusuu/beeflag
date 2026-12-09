@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from pathlib import Path
 from typing import Any
 
 from ..classify import HONEYPOT_CHECK, classify_command
+from ..samples import kinds as sample_kinds
 
 RANGES = {"1h": 3600, "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "all": None}
 BUCKETS = {"1h": 60, "24h": 3600, "7d": 2 * 3600, "30d": 6 * 3600, "all": 86400}
@@ -510,3 +512,20 @@ def meta(conn: sqlite3.Connection) -> dict[str, Any]:
     ).fetchone()
     sensors = [r[0] for r in conn.execute("SELECT DISTINCT sensor FROM events")]
     return {**dict(row), "sensors": sensors}
+
+
+def samples(conn: sqlite3.Connection, data_dir: Path, limit: int = 200) -> dict[str, Any]:
+    """Files pushed to the sensor, newest upload first, one row per (sample, session)."""
+    items = [_event(i) for i in _rows(conn.execute(
+        f"{_EVENT_SELECT} WHERE e.type = 'ssh.upload' ORDER BY e.id DESC LIMIT ?",
+        (min(max(limit, 1), 1000),)))]
+    rows = [{
+        "id": i["id"], "ts": i["ts"], "src_ip": i["src_ip"], "session_id": i["session_id"],
+        "country_code": i.get("country_code"), "as_org": i.get("as_org"),
+        "path": i["data"].get("path"), "size": i["data"].get("size"),
+        "sha256": i["data"].get("sha256"), "method": i["data"].get("method"),
+    } for i in items]
+    found = sample_kinds(data_dir, sorted({r["sha256"] for r in rows if r["sha256"]}))
+    for row in rows:
+        row["kind"] = found.get(row["sha256"] or "", "missing")
+    return {"items": rows, "unique": len(found)}

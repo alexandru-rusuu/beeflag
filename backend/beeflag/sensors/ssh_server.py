@@ -25,15 +25,25 @@ from ..config import Settings
 from ..honeytokens import Honeytokens
 from ..store import Recorder
 from .fake_fs import DREAM, EVM_USERS, SERVICE_USERS, SOLANA_USERS, STEALTH, FakeFS
+from .fake_sftp import FakeSFTPServer
 from .fake_shell import FakeShell
-from .uploads import MAX_FS_COPY, read_stdin, reads_stdin, receive_scp, save_sample, scp_sink_target
+from .uploads import (
+    MAX_FS_COPY,
+    read_stdin,
+    reads_script,
+    reads_stdin,
+    receive_scp,
+    save_sample,
+    scp_sink_target,
+)
 
 log = logging.getLogger("beeflag.ssh")
 
 IDLE_TIMEOUT = 180  # seconds without input before an interactive shell is closed
 MAX_SESSION = 15 * 60  # hard limit for one session
-MAX_COMMANDS = 300
-MAX_LINE = 8192
+MAX_COMMANDS = 1000
+MAX_LINE = 64 * 1024  # longer commands are cut here; the full text is kept as a sample
+MAX_ENV = 4096  # characters of each client environment variable that are recorded
 MAX_FAILED_AUTH = 6  # OpenSSH's default MaxAuthTries
 
 WEAK_USERS = {
@@ -244,25 +254,37 @@ async def handle_process(process: asyncssh.SSHServerProcess) -> None:
                       honeytokens=server.ctx.honeytokens, troll=settings.troll,
                       fs=server.ctx.filesystem(server.src_ip, server.username))
 
-    if process.subsystem:  # sftp and friends are not offered
+    _record_env(server, process.env)
+    if process.subsystem:  # sftp has its own handler; anything else does not exist
+        _record_command(server, f"subsystem {process.subsystem}",
+                        f"subsystem request for {process.subsystem} failed\n", "exec")
         process.exit(1)
         return
 
     if process.command is not None:  # "ssh host <command>"
         command = process.command[:MAX_LINE]
+        if len(process.command) > MAX_LINE:  # padding to push the payload out of the log
+            full = process.command.encode("utf-8", "replace")
+            _keep_upload(server, shell, "(long command)", full, len(full), "long-command",
+                         command[:200])
         target = scp_sink_target(command)
         if target is not None:
             await _scp_upload(process, server, shell, command, target)
             return
-        binary = reads_stdin(command)
-        if binary:  # "cat > x" with the file piped in: keep it as a sample
+        script = reads_script(command)
+        binary = script or reads_stdin(command)
+        logged = command
+        if binary:  # the file or the program itself is piped in: keep it as a sample
             data = await read_stdin(process)
             if data:
-                _keep_upload(server, shell, _redirect_target(command), data, len(data),
-                             "stdin", command)
+                name = "(stdin script)" if script else _redirect_target(command)
+                _keep_upload(server, shell, name, data, len(data), "stdin", command)
                 shell.pending_stdin = data[:MAX_FS_COPY].decode("latin-1")
+                if script:
+                    text = data[:MAX_LINE].decode("utf-8", "replace").rstrip("\n")
+                    logged = f"{command} <<'EOF'\n{text}\nEOF"
         output, status = shell.run(command)
-        _record_command(server, command, output, "exec")
+        _record_command(server, logged, output, "exec")
         await _troll_pause(shell)
         process.stdout.write(output.encode() if binary else output)
         process.exit(status)
@@ -274,6 +296,28 @@ async def handle_process(process: asyncssh.SSHServerProcess) -> None:
         shell.save_history()
 
 
+def _record_env(server: HoneypotServer, env) -> None:
+    """Variables the client sent with the channel (``SendEnv``, ``ssh -o SetEnv=...``)."""
+    if not env:
+        return
+    pairs = {str(k)[:128]: str(v)[:MAX_ENV] for k, v in list(env.items())[:64]}
+    text = " ".join(f"{k}={v}" for k, v in pairs.items())
+    server._record(server.ctx.store.record_ssh_note, type_="ssh.env",
+                   message=f"client environment: {text}", data={"env": pairs})
+
+
+def _record_limit(server: HoneypotServer, reason: str, commands: int) -> None:
+    server._record(server.ctx.store.record_ssh_note, type_="ssh.limit",
+                   message=f"session closed by the sensor: {reason} ({commands} commands)",
+                   data={"reason": reason, "commands": commands})
+
+
+def _unsent_input(process: asyncssh.SSHServerProcess) -> str:
+    """What was typed at the prompt but never sent with Enter (asyncssh's line editor)."""
+    editor = getattr(process.channel, "_editor", None)
+    return str(getattr(editor, "_line", "") or "")
+
+
 def _redirect_target(command: str) -> str:
     match = re.search(r">{1,2}\s*([^\s;&|]+)|\bof=([^\s;&|]+)", command)
     return (match.group(1) or match.group(2)).strip("'\"") if match else "-"
@@ -282,7 +326,7 @@ def _redirect_target(command: str) -> str:
 def _keep_upload(server: HoneypotServer, shell: FakeShell, name: str, data: bytes, size: int,
                  method: str, command: str) -> None:
     """Store the sample, mirror it in the fake filesystem and record the upload."""
-    path = shell._path(name)
+    path = name if name.startswith("(") else shell._path(name)
     sha256 = save_sample(server.ctx.settings.data_dir, data)
     log.info("%s upload from %s: %s (%d bytes, sha256 %s)", method, server.src_ip, path,
              size, sha256)
@@ -334,6 +378,9 @@ async def _interactive(process: asyncssh.SSHServerProcess, server: HoneypotServe
             break
         if not line:  # EOF
             break
+        if not line.endswith("\n"):  # last line without a newline: not run, but recorded
+            _record_command(server, line[:MAX_LINE], "", "unsent")
+            break
         command = line.rstrip("\r\n")[:MAX_LINE]
         if not command.strip():
             continue
@@ -343,9 +390,33 @@ async def _interactive(process: asyncssh.SSHServerProcess, server: HoneypotServe
         await _troll_pause(shell)
         if output:
             process.stdout.write(output)
+    unsent = _unsent_input(process).strip()
+    if unsent:
+        _record_command(server, unsent[:MAX_LINE], "", "unsent")
+    if commands >= MAX_COMMANDS:
+        _record_limit(server, "too many commands", commands)
+    elif not shell.exited and time.monotonic() - started >= MAX_SESSION:
+        _record_limit(server, "session time limit", commands)
     if shell.exited:
         process.stdout.write("logout\n")
     process.exit(0)
+
+
+def _sftp_factory(chan: asyncssh.SSHServerChannel) -> FakeSFTPServer:
+    server: HoneypotServer = chan.get_connection().get_extra_info("beeflag_server")
+    settings = server.ctx.settings
+    shell = FakeShell(settings.ssh_hostname, server.username, server.src_ip,
+                      honeytokens=server.ctx.honeytokens, troll=settings.troll,
+                      fs=server.ctx.filesystem(server.src_ip, server.username))
+    _record_env(server, chan.get_environment())
+
+    def on_command(action: str, output: str) -> None:
+        _record_command(server, f"sftp> {action}", output, "sftp")
+
+    def on_upload(path: str, data: bytes) -> None:
+        _keep_upload(server, shell, path, data, len(data), "sftp", f"sftp> put {path}")
+
+    return FakeSFTPServer(chan, shell.fs, server.username, on_command, on_upload)
 
 
 def load_host_keys(key_dir: Path) -> list[asyncssh.SSHKey]:
@@ -407,6 +478,8 @@ async def start_ssh_server(settings: Settings, recorder: Recorder,
         keepalive_interval=30,
         keepalive_count_max=3,
         allow_scp=False,
+        sftp_factory=_sftp_factory,
+        max_line_length=MAX_LINE,
         agent_forwarding=False,
         x11_forwarding=False,
     )

@@ -11,6 +11,7 @@ import { AttackersPage } from "./pages/Attackers";
 import { CommandsPage } from "./pages/Commands";
 import { CredentialsPage } from "./pages/Credentials";
 import { HttpPage } from "./pages/Http";
+import { SamplesPage } from "./pages/Samples";
 import { LivePage } from "./pages/Live";
 import { NotFoundPage } from "./pages/NotFound";
 import { OverviewPage } from "./pages/Overview";
@@ -36,6 +37,7 @@ createRoot(document.getElementById("root")!).render(
                 <Route path="/credentials" element={<CredentialsPage />} />
                 <Route path="/commands" element={<CommandsPage />} />
                 <Route path="/http" element={<HttpPage />} />
+                <Route path="/files" element={<SamplesPage />} />
                 <Route path="/attackers" element={<AttackersPage />} />
                 <Route path="/attackers/:ip" element={<AttackerDetailPage />} />
                 <Route path="*" element={<NotFoundPage />} />

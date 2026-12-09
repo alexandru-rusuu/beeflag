@@ -259,3 +259,34 @@ export interface Meta {
   version: string;
   geoip: boolean;
 }
+
+export interface SampleRow {
+  id: number;
+  ts: number;
+  src_ip: string;
+  session_id: string | null;
+  country_code: string | null;
+  as_org: string | null;
+  path: string | null;
+  size: number | null;
+  sha256: string | null;
+  method: string | null;
+  kind: string;
+}
+
+export interface SampleList {
+  items: SampleRow[];
+  unique: number;
+}
+
+export interface SampleDetail {
+  sha256: string;
+  size: number;
+  kind: string;
+  text?: string;
+  truncated?: boolean;
+  hexdump?: string;
+  strings?: string[];
+  strings_total?: number;
+  interesting?: string[];
+}
