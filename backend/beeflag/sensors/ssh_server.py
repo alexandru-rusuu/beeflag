@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import re
 import time
 import uuid
 from collections import OrderedDict
@@ -25,6 +26,7 @@ from ..honeytokens import Honeytokens
 from ..store import Recorder
 from .fake_fs import DREAM, EVM_USERS, SERVICE_USERS, SOLANA_USERS, STEALTH, FakeFS
 from .fake_shell import FakeShell
+from .uploads import MAX_FS_COPY, read_stdin, reads_stdin, receive_scp, save_sample, scp_sink_target
 
 log = logging.getLogger("beeflag.ssh")
 
@@ -248,10 +250,21 @@ async def handle_process(process: asyncssh.SSHServerProcess) -> None:
 
     if process.command is not None:  # "ssh host <command>"
         command = process.command[:MAX_LINE]
+        target = scp_sink_target(command)
+        if target is not None:
+            await _scp_upload(process, server, shell, command, target)
+            return
+        binary = reads_stdin(command)
+        if binary:  # "cat > x" with the file piped in: keep it as a sample
+            data = await read_stdin(process)
+            if data:
+                _keep_upload(server, shell, _redirect_target(command), data, len(data),
+                             "stdin", command)
+                shell.pending_stdin = data[:MAX_FS_COPY].decode("latin-1")
         output, status = shell.run(command)
         _record_command(server, command, output, "exec")
         await _troll_pause(shell)
-        process.stdout.write(output)
+        process.stdout.write(output.encode() if binary else output)
         process.exit(status)
         return
 
@@ -259,6 +272,40 @@ async def handle_process(process: asyncssh.SSHServerProcess) -> None:
         await _interactive(process, server, shell)
     finally:
         shell.save_history()
+
+
+def _redirect_target(command: str) -> str:
+    match = re.search(r">{1,2}\s*([^\s;&|]+)|\bof=([^\s;&|]+)", command)
+    return (match.group(1) or match.group(2)).strip("'\"") if match else "-"
+
+
+def _keep_upload(server: HoneypotServer, shell: FakeShell, name: str, data: bytes, size: int,
+                 method: str, command: str) -> None:
+    """Store the sample, mirror it in the fake filesystem and record the upload."""
+    path = shell._path(name)
+    sha256 = save_sample(server.ctx.settings.data_dir, data)
+    log.info("%s upload from %s: %s (%d bytes, sha256 %s)", method, server.src_ip, path,
+             size, sha256)
+    server._record(server.ctx.store.record_ssh_upload, path=path, size=size, sha256=sha256,
+                   method=method, command=command)
+
+
+async def _scp_upload(process: asyncssh.SSHServerProcess, server: HoneypotServer,
+                      shell: FakeShell, command: str, target: str) -> None:
+    received: list[str] = []
+
+    async def on_file(name: str, size: int, data: bytes) -> None:
+        path = shell._path(target)
+        if shell.fs.is_dir(path):
+            path = f"{path.rstrip('/')}/{name}"
+        await asyncio.to_thread(_keep_upload, server, shell, path, data, size, "scp", command)
+        shell.fs.write(path, data[:MAX_FS_COPY].decode("latin-1") if size <= MAX_FS_COPY
+                       else "")
+        received.append(f"{path} ({size} bytes)")
+
+    status = await receive_scp(process, on_file)
+    _record_command(server, command, "".join(f"received {r}\n" for r in received), "exec")
+    process.exit(status)
 
 
 async def _interactive(process: asyncssh.SSHServerProcess, server: HoneypotServer,
