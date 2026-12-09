@@ -272,6 +272,7 @@ export interface SampleRow {
   sha256: string | null;
   method: string | null;
   kind: string;
+  wallets: number;
 }
 
 export interface SampleList {
@@ -289,4 +290,40 @@ export interface SampleDetail {
   strings?: string[];
   strings_total?: number;
   interesting?: string[];
+  entropy?: number;
+  elf?: ElfInfo | null;
+  unpacked?: UnpackedSample;
+  miner: MinerIocs;
+}
+
+export interface ElfInfo {
+  bits: number;
+  endian: string;
+  machine?: string;
+  type?: string;
+  linking?: string;
+  sections?: number;
+  stripped?: boolean;
+  go?: boolean;
+  packer?: string | null;
+}
+
+export interface UnpackedSample {
+  ok: boolean;
+  tool?: boolean;
+  size?: number;
+  sha256?: string;
+  elf?: ElfInfo | null;
+  entropy?: number;
+  interesting?: string[];
+  strings?: string[];
+  strings_total?: number;
+}
+
+export interface MinerIocs {
+  wallets: string[];
+  pools: string[];
+  config: { key: string; value: string }[];
+  cli: { key: string; value: string }[];
+  xmrig: boolean;
 }

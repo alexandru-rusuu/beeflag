@@ -1,10 +1,10 @@
-import { FileCode2, FileWarning } from "lucide-react";
+import { FileCode2, FileWarning, Wallet } from "lucide-react";
 import { useState } from "react";
 import { Mono, SessionLink } from "../components/bits";
 import { Badge, Card, CopyButton, Drawer, Empty, ErrorNote, IpLink, KeyValue, Loading, PageHeader, table } from "../components/ui";
 import { useApi } from "../lib/api";
 import { formatDateTime, formatNumber, timeAgo } from "../lib/format";
-import type { SampleDetail, SampleList, SampleRow } from "../lib/types";
+import type { ElfInfo, MinerIocs, SampleDetail, SampleList, SampleRow } from "../lib/types";
 
 const KIND: Record<string, { label: string; tone: "critical" | "serious" | "honey" | "info" | "neutral" }> = {
   script: { label: "script", tone: "honey" },
@@ -78,7 +78,16 @@ export function SamplesPage() {
                         </td>
                         <td className={`${table.td} whitespace-nowrap text-ink-2`}>{METHOD[s.method ?? ""] ?? s.method}</td>
                         <td className={`${table.td} max-w-xs`}><Mono className="break-all">{s.path}</Mono></td>
-                        <td className={table.td}><Badge tone={kind.tone}>{kind.label}</Badge></td>
+                        <td className={table.td}>
+                          <span className="inline-flex flex-wrap gap-1">
+                            <Badge tone={kind.tone}>{kind.label}</Badge>
+                            {s.wallets > 0 && (
+                              <Badge tone="critical" icon={<Wallet className="size-3" />}>
+                                {s.wallets === 1 ? "wallet" : `${s.wallets} wallets`}
+                              </Badge>
+                            )}
+                          </span>
+                        </td>
                         <td className={`${table.td} num text-right whitespace-nowrap`}>{formatBytes(s.size)}</td>
                         <td className={table.td}><Mono className="text-ink-3">{s.sha256?.slice(0, 16)}…</Mono></td>
                       </tr>
@@ -135,6 +144,43 @@ function SampleView({ row }: { row: SampleRow }) {
       </p>
       {detail.error && <ErrorNote error={detail.error} />}
       {!d && !detail.error && <Loading />}
+      {d && <MinerView m={d.miner} />}
+      {d?.elf && (
+        <section>
+          <h3 className="mb-2 text-xs font-medium text-ink-3">Binary</h3>
+          <ElfView elf={d.elf} entropy={d.entropy} />
+        </section>
+      )}
+      {d?.unpacked && (
+        <section>
+          <h3 className="mb-2 text-xs font-medium text-ink-3">Unpacked (upx -d)</h3>
+          {!d.unpacked.ok ? (
+            <p className="text-sm text-ink-2">
+              {d.unpacked.tool
+                ? "UPX could not unpack it: the packer header was probably altered on purpose."
+                : "The upx tool is not installed on this server."}
+            </p>
+          ) : (
+            <div className="flex flex-col gap-3">
+              <KeyValue
+                items={[
+                  ["Size", formatBytes(d.unpacked.size ?? null)],
+                  ["SHA-256", (
+                    <span className="inline-flex items-center gap-1">
+                      <Mono className="break-all">{d.unpacked.sha256}</Mono>
+                      {d.unpacked.sha256 && <CopyButton text={d.unpacked.sha256} label="Copy hash" />}
+                    </span>
+                  )],
+                ]}
+              />
+              {d.unpacked.elf && <ElfView elf={d.unpacked.elf} entropy={d.unpacked.entropy} />}
+              {d.unpacked.interesting && d.unpacked.interesting.length > 0 && (
+                <pre className="max-h-64 overflow-auto rounded-lg border border-line bg-surface-2 p-3 font-mono text-xs leading-5 text-critical-ink">{d.unpacked.interesting.join("\n")}</pre>
+              )}
+            </div>
+          )}
+        </section>
+      )}
       {d?.text !== undefined && (
         <section>
           <h3 className="mb-2 text-xs font-medium text-ink-3">
@@ -164,5 +210,84 @@ function SampleView({ row }: { row: SampleRow }) {
         </>
       )}
     </div>
+  );
+}
+
+/** "gulf.moneroocean.stream:10128" -> "https://moneroocean.stream" (pool sites show a wallet's stats). */
+function poolSite(pool: string): string | null {
+  const host = pool.replace(/^stratum\+\w+:\/\//i, "").split(":")[0];
+  if (/^[\d.]+$/.test(host)) return null;
+  const labels = host.split(".");
+  return labels.length >= 2 ? `https://${labels.slice(-2).join(".")}` : null;
+}
+
+function MinerView({ m }: { m: MinerIocs }) {
+  const settings = [...m.config, ...m.cli];
+  if (!m.wallets.length && !m.pools.length && !settings.length && !m.xmrig) return null;
+  return (
+    <section className="rounded-lg border border-critical/30 bg-critical/5 p-3">
+      <h3 className="mb-3 inline-flex items-center gap-2 text-sm font-medium text-ink">
+        <Wallet className="size-4 text-critical" />
+        Miner config{m.xmrig ? " · XMRig" : ""}
+      </h3>
+      <div className="flex flex-col gap-3 text-sm">
+        {m.wallets.length > 0 && (
+          <div>
+            <div className="mb-1 text-xs text-ink-3">Wallet{m.wallets.length > 1 ? "s" : ""} (Monero)</div>
+            {m.wallets.map((w) => (
+              <div key={w} className="flex items-start gap-1">
+                <Mono className="break-all text-critical-ink">{w}</Mono>
+                <CopyButton text={w} label="Copy wallet" />
+              </div>
+            ))}
+          </div>
+        )}
+        {m.pools.length > 0 && (
+          <div>
+            <div className="mb-1 text-xs text-ink-3">Pools</div>
+            {m.pools.map((p) => {
+              const site = poolSite(p);
+              return (
+                <div key={p} className="flex items-center gap-3">
+                  <Mono className="break-all">{p}</Mono>
+                  {site && (
+                    <a className="text-xs text-honey-ink hover:underline" target="_blank" rel="noreferrer noopener" href={site}>
+                      pool site
+                    </a>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {settings.length > 0 && (
+          <div>
+            <div className="mb-1 text-xs text-ink-3">Settings found in the file</div>
+            <KeyValue items={settings.map((s) => [<Mono>{s.key}</Mono>, <Mono className="break-all">{s.value}</Mono>])} />
+          </div>
+        )}
+        {m.wallets.length > 0 && (
+          <p className="text-xs text-ink-3">
+            Paste the wallet on the pool's site to see its hashrate, workers (infected machines) and payouts.
+            Pools can ban a wallet reported as a botnet's.
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function ElfView({ elf, entropy }: { elf: ElfInfo; entropy?: number }) {
+  return (
+    <KeyValue
+      items={[
+        ["CPU", `${elf.machine ?? "?"} · ${elf.bits}-bit · ${elf.endian}-endian`],
+        ["Type", `${elf.type ?? "?"} · ${elf.linking ?? "?"}ally linked`],
+        ["Symbols", elf.stripped ? "stripped" : "not stripped"],
+        ["Built with", elf.go ? "Go" : "C / other"],
+        ["Packer", elf.packer ? <Badge tone="serious">{elf.packer}</Badge> : "none seen"],
+        ["Entropy", entropy !== undefined ? `${entropy.toFixed(2)} bits/byte${entropy > 7.2 ? " (packed or encrypted)" : ""}` : "–"],
+      ]}
+    />
   );
 }
