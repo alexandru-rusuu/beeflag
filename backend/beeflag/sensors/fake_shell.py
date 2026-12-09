@@ -32,7 +32,11 @@ _SIMPLE_ESCAPES = {
     "n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b", "f": "\f",
     "v": "\v", "\\": "\\",
 }
-_VAR = re.compile(r"\$\{(#?)(\w+)(?::?-([^}]*))?\}|\$(\w+|\?|\$|#)")
+_VAR = re.compile(r"\$\{(#?)(\w+)(?::?-([^}]*))?\}|\$([A-Za-z_]\w*|[0-9]|\?|\$|#|@|\*)")
+#: "name() {", "name () {" or "function name {": the start of a shell function
+_FUNC_DEF = re.compile(
+    r"(?:function\s+([A-Za-z_][\w.:-]*)\s*(?:\(\s*\))?|([A-Za-z_][\w.:-]*)\s*\(\s*\))\s*(.*)",
+    re.S)
 _ASSIGN_END = re.compile(r"(?:^|[\s;&|(])[A-Za-z_]\w*=$")
 _UNQUOTED_SPECIAL = re.compile(r"([\\'\"|&;<>()`$*?\[\]{}])")
 _ARITH_OK = re.compile(r"[\d\s+\-*/%()<>=!&|^~?:]*")
@@ -73,7 +77,8 @@ _BUILTINS = {
     "cd", "echo", "printf", "export", "pwd", "history", "exit", "logout", "test", "[", "[[",
     "type", "command", "alias", "unalias", "unset", "set", "source", ".", "true", "false",
     "read", "kill", "ulimit", "umask", "wait", "trap", "shopt", "disown", "jobs", "bg", "fg",
-    "hash", "help", "let", "local", "declare", "eval", "exec", "times", ":",
+    "hash", "help", "let", "local", "declare", "eval", "exec", "times", ":", "shift",
+    "return",
 }
 _KEYWORDS = {"if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "}"}
 MAX_LOOP = 200  # iterations per loop, so "while true" cannot hang the session
@@ -233,7 +238,10 @@ class _Parse:
         while self.i < len(self.parts) and self.word() not in stop:
             op, text = self.parts[self.i]
             word = self.word()
-            if word == "if":
+            if word not in _KEYWORDS and (fn := _FUNC_DEF.fullmatch(text.strip())):
+                self.i += 1
+                items.append((op, self._function(fn.group(1) or fn.group(2), fn.group(3))))
+            elif word == "if":
                 self.i += 1
                 items.append((op, self._if()))
             elif word in {"while", "until"}:
@@ -273,6 +281,20 @@ class _Parse:
         body = self.block({"done"})
         self._expect("done")
         return body
+
+    def _function(self, name: str, rest: str) -> tuple:
+        rest = rest.strip()
+        if not rest and self.word() == "{":  # the body opens on the next line
+            self.i += 1
+        elif rest.startswith("{"):
+            inner = rest[1:].strip()
+            if inner:
+                self.parts[self.i:self.i] = _split_keywords([(None, inner)])
+        else:
+            return ("error", rest.split(" ", 1)[0] if rest else "newline")
+        body = self.block({"}"})
+        self._expect("}")
+        return ("func", name, body)
 
     def _if(self) -> tuple:
         branches = []
@@ -426,6 +448,16 @@ class FakeShell:
         self.session_pid = 0
         self.processes = _process_table(self, seed)
         self._register_proc()
+        #: $$ of the shell running right now; "sh -c" gets a fresh one
+        self.pid = self.session_pid
+        self._next_pid = self.session_pid + 40
+        #: $0 and $1.. ("set --", "sh -c cmd a b", function arguments)
+        self.arg0 = "-bash"
+        self.positional: list[str] = []
+        self.functions: dict[str, list] = {}
+        self._calls = 0
+        #: exit status given to "return", until the function call unwinds
+        self._returning: int | None = None
         self._depth = 0
         self._steps = 0
         #: stdin of an exec request ("cat > x" with a file piped in), used once
@@ -555,7 +587,7 @@ class FakeShell:
         output: list[str] = []
         status = self.last_status
         for op, node in items:
-            if self.exited:
+            if self._stopped():
                 break
             if (op == "&&" and status != 0) or (op == "||" and status == 0):
                 continue
@@ -563,6 +595,9 @@ class FakeShell:
             self.last_status = status
             output.append(out)
         return "".join(output), status
+
+    def _stopped(self) -> bool:
+        return self.exited or self._returning is not None
 
     def _exec_node(self, node: tuple) -> tuple[str, int]:
         self._steps += 1
@@ -577,7 +612,7 @@ class FakeShell:
                 if status == 0:
                     more, status = self._exec(body)
                     return out + more, status
-                if self.exited:
+                if self._stopped():
                     return out, status
             if node[2]:
                 return self._exec(node[2])
@@ -589,7 +624,7 @@ class FakeShell:
                 self.env[var] = word
                 out, status = self._exec(body)
                 output.append(out)
-                if self.exited:
+                if self._stopped():
                     break
             return "".join(output), status
         if kind == "while":
@@ -598,7 +633,7 @@ class FakeShell:
             for _ in range(MAX_LOOP):
                 out, cstatus = self._exec(cond)
                 output.append(out)
-                if (cstatus == 0) == until or self.exited:
+                if (cstatus == 0) == until or self._stopped():
                     break
                 out, status = self._exec(body)
                 output.append(out)
@@ -610,7 +645,39 @@ class FakeShell:
                 out, err, _ = self._apply_redirects(out, "", status, redirects)
                 out = err + out
             return out, status
+        if kind == "func":
+            self.functions[node[1]] = node[2]
+            return "", 0
         return f"-bash: syntax error near unexpected token `{node[1]}'\n", 2
+
+    def _call(self, name: str, args: list[str]) -> tuple[str, int]:
+        """Run a shell function with its own $1.. ; "return" ends it early."""
+        if self._calls >= self.MAX_DEPTH * 4:  # "f() { f; }; f" must not hang the sensor
+            return f"-bash: {name}: maximum function nesting level exceeded (16)\n", 1
+        saved = self.positional
+        self.positional = list(args)
+        self._calls += 1
+        try:
+            out, status = self._exec(self.functions[name])
+        finally:
+            self._calls -= 1
+            self.positional = saved
+        if self._returning is not None:
+            status, self._returning = self._returning, None
+        return out, status
+
+    def _subshell(self, script: str, arg0: str, args: list[str]) -> tuple[str, int]:
+        """A child shell ("sh -c", "bash script"): its own $$, $0, $@, functions and exit."""
+        saved = (self.pid, self.arg0, self.positional, self.functions, self.exited)
+        self._next_pid += random.randint(1, 4)
+        self.pid = self._next_pid
+        self.arg0, self.positional = arg0, list(args)
+        self.functions = dict(self.functions)
+        self.exited = False
+        try:
+            return self.run(script)
+        finally:
+            self.pid, self.arg0, self.positional, self.functions, self.exited = saved
 
     # -- parsing ---------------------------------------------------------------------------
 
@@ -686,10 +753,17 @@ class FakeShell:
         if name == "?":
             return str(self.last_status)
         if name == "$":
-            return str(random.randint(1000, 30000))
+            return str(self.pid)
         if name == "#":
-            return "0"
-        value = self.env.get(name, "")
+            return str(len(self.positional))
+        if name in {"@", "*"}:
+            return " ".join(self.positional)
+        if name.isdigit():
+            index = int(name)
+            value = self.arg0 if index == 0 else (
+                self.positional[index - 1] if index <= len(self.positional) else "")
+        else:
+            value = self.env.get(name, "")
         if length:
             return str(len(value))
         if not value and default is not None:
@@ -735,6 +809,9 @@ class FakeShell:
             return "", "", 0
 
         name = args[0]
+        if name in self.functions:
+            out, status = self._call(name, args[1:])
+            return self._apply_redirects(out, "", status, redirects)
         program = name.rsplit("/", 1)[-1]
         handler = self.commands.get(program)
         if handler is not None and program not in _BUILTINS and self._where(name) is None:
@@ -837,6 +914,12 @@ class FakeShell:
         }
         table.update({
             "false": lambda a, s: ("", "", 1),
+            "set": self._set,
+            "shift": self._shift,
+            "return": self._return,
+            "local": self._local,
+            "declare": self._local,
+            "unset": self._unset,
             "echo": self._echo,
             "printf": self._printf,
             "uname": self._uname,
@@ -886,7 +969,7 @@ class FakeShell:
             "tftp": self._tftp,
             "ftpget": self._tftp,
             "sh": self._sh,
-            "bash": self._sh,
+            "bash": lambda a, s: self._sh(a, s, "bash"),
             "dash": self._sh,
             "busybox": self._busybox,
             "grep": self._grep,
@@ -1249,7 +1332,9 @@ class FakeShell:
         for name in names:
             path = self._where(name)
             if style == "type":
-                if name in _BUILTINS:
+                if name in self.functions:
+                    out.append(f"{name} is a function\n")
+                elif name in _BUILTINS:
                     out.append(f"{name} is a shell builtin\n")
                 elif path:
                     out.append(f"{name} is {path}\n")
@@ -1539,24 +1624,79 @@ class FakeShell:
             self.fs.write(self._path(posixpath.basename(remote)), "")
         return "", "", 0
 
-    def _sh(self, args: list[str], stdin: str) -> Result:
+    def _sh(self, args: list[str], stdin: str, name: str = "sh") -> Result:
         if "-c" in args:
             index = args.index("-c")
             if index + 1 < len(args):
-                out, status = self.run(args[index + 1])
+                rest = args[index + 2:]
+                out, status = self._subshell(args[index + 1], rest[0] if rest else name,
+                                             rest[1:])
                 return out, "", status
             return "", "sh: 0: -c requires an argument\n", 2
-        scripts = [a for a in args if not a.startswith("-")]
-        if scripts:
-            path = self._path(scripts[0])
+        first = next((i for i, a in enumerate(args) if not a.startswith("-")), None)
+        if first is not None:
+            script = args[first]
+            path = self._path(script)
             if self.fs.is_file(path):
                 content = self.fs.read(path) or ""
-                out, status = self.run(content) if content.strip() else ("", 0)
+                out, status = (self._subshell(content, script, args[first + 1:])
+                               if content.strip() else ("", 0))
                 return out, "", status
-            return "", f"sh: 0: cannot open {scripts[0]}: No such file\n", 2
+            return "", f"sh: 0: cannot open {script}: No such file\n", 2
         if stdin.strip():
-            out, status = self.run(stdin)
+            out, status = self._subshell(stdin, name, [])
             return out, "", status
+        return "", "", 0
+
+    def _set(self, args: list[str], stdin: str) -> Result:
+        if not args:
+            return "".join(f"{k}={shlex.quote(v)}\n" for k, v in sorted(self.env.items())), "", 0
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg == "--":
+                self.positional = args[i + 1:]
+                break
+            if arg in {"-o", "+o"}:
+                i += 2
+                continue
+            if arg[:1] not in {"-", "+"}:
+                self.positional = args[i:]
+                break
+            i += 1
+        return "", "", 0
+
+    def _shift(self, args: list[str], stdin: str) -> Result:
+        count = int(args[0]) if args and args[0].isdigit() else 1
+        if count > len(self.positional):
+            return "", "", 1
+        self.positional = self.positional[count:]
+        return "", "", 0
+
+    def _return(self, args: list[str], stdin: str) -> Result:
+        if not self._calls:
+            return "", "-bash: return: can only `return' from a function or sourced script\n", 1
+        if args and not args[0].lstrip("-").isdigit():
+            self._returning = 2
+            return "", f"-bash: return: {args[0]}: numeric argument required\n", 2
+        self._returning = int(args[0]) & 255 if args else self.last_status
+        return "", "", self._returning
+
+    def _local(self, args: list[str], stdin: str) -> Result:
+        for arg in args:
+            if not arg.startswith("-"):
+                name, eq, value = arg.partition("=")
+                if eq or name not in self.env:
+                    self.env[name] = value
+        return "", "", 0
+
+    def _unset(self, args: list[str], stdin: str) -> Result:
+        functions = "-f" in args
+        for name in (a for a in args if not a.startswith("-")):
+            if functions or name not in self.env:
+                self.functions.pop(name, None)
+            if not functions:
+                self.env.pop(name, None)
         return "", "", 0
 
     def _busybox(self, args: list[str], stdin: str) -> Result:
@@ -2028,4 +2168,4 @@ class FakeShell:
 
     def _exit(self, args: list[str], stdin: str) -> Result:
         self.exited = True
-        return "", "", 0
+        return "", "", int(args[0]) & 255 if args and args[0].isdigit() else self.last_status
