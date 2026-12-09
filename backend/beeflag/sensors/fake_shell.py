@@ -23,6 +23,7 @@ from ..honeytokens import Honeytokens
 from .fake_awk import run_awk
 from .fake_fs import ARCH, DREAM, KERNEL_RELEASE, KERNEL_VERSION, STEALTH, FakeFS, Machine
 from .fake_sed import SedError, run_sed
+from .fake_userland import generic, userland
 
 Result = tuple[str, str, int]  # stdout, stderr, exit status
 
@@ -422,6 +423,8 @@ class FakeShell:
         self._register_proc()
         self._depth = 0
         self._steps = 0
+        #: stdin of an exec request ("cat > x" with a file piped in), used once
+        self.pending_stdin: str | None = None
         self.commands: dict[str, Callable[[list[str], str], Result]] = self._command_table()
 
     # -- public API ------------------------------------------------------------------------
@@ -689,7 +692,9 @@ class FakeShell:
         return value
 
     def _run_pipeline(self, segment: str) -> tuple[str, int]:
-        stdin, errors, status = "", [], 0
+        # data the client piped into "ssh host 'cat > x'" goes to the first command reading it
+        stdin, self.pending_stdin = self.pending_stdin or "", None
+        errors, status = [], 0
         stages = split_pipeline(segment)
         for index, stage in enumerate(stages):
             self._last_stage = index == len(stages) - 1
@@ -729,7 +734,9 @@ class FakeShell:
         handler = self.commands.get(program)
         if handler is not None and program not in _BUILTINS and self._where(name) is None:
             handler = None  # e.g. busybox or tftp: not on a stock Ubuntu server
-        if handler is None:
+        if handler is None and self._where(name) is not None:
+            out, err, status = generic(self, program, args[1:], stdin)
+        elif handler is None:
             out, err, status = self._run_unknown(name, args[1:])
         else:
             try:
@@ -815,7 +822,7 @@ class FakeShell:
     def _command_table(self) -> dict[str, Callable[[list[str], str], Result]]:
         silent = {
             "true", ":", "chmod", "chown", "chgrp", "chattr", "sync", "sleep", "kill",
-            "pkill", "killall", "service", "systemctl", "iptables", "ufw", "setenforce",
+            "pkill", "killall", "service", "systemctl", "ufw", "setenforce",
             "unset", "alias", "ulimit", "clear", "reset", "source", ".", "disown", "wait",
             "trap", "set", "shopt", "umask", "chpasswd", "usermod", "useradd", "nano", "vi",
             "vim", "perl", "python", "python3", "php", "screen", "tmux", "logger",
@@ -927,6 +934,8 @@ class FakeShell:
                                    + ("nvme1n1 259:0    0  3.5T  0 disk /data\n"
                                       if self.m.data_disk else ""), "", 0),
         })
+        for name, handler in userland(self).items():
+            table.setdefault(name, handler)
         return table
 
     def _echo(self, args: list[str], stdin: str) -> Result:

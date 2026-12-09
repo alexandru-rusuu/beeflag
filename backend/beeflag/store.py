@@ -337,6 +337,28 @@ class Store:
                     message=f"download attempt {_short(url)}", data={"url": url},
                 )
 
+    def record_ssh_upload(
+        self, session_id: str, sensor: str, src_ip: str, src_port: int | None,
+        *, path: str, size: int, sha256: str, method: str, command: str,
+        ts: float | None = None,
+    ) -> None:
+        """A file the attacker pushed to us (scp, or piped into the session)."""
+        ts = _ts(ts)
+        url = f"upload://{path}#sha256={sha256}"
+        with self._lock, self.conn:
+            cur = self.conn.cursor()
+            cur.execute(
+                "INSERT INTO downloads (ts, session_id, src_ip, url, command)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (ts, session_id, src_ip, url, command),
+            )
+            self._event(
+                cur, ts=ts, sensor=sensor, protocol="ssh", type_="ssh.upload",
+                src_ip=src_ip, src_port=src_port, session_id=session_id,
+                message=f"{method} upload {_short(path)} ({size} bytes, sha256 {sha256[:16]}…)",
+                data={"path": path, "size": size, "sha256": sha256, "method": method},
+            )
+
     def record_ssh_tunnel(
         self, session_id: str, sensor: str, src_ip: str, src_port: int | None,
         *, dest_host: str, dest_port: int, ts: float | None = None,
