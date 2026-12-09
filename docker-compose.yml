@@ -42,6 +42,7 @@ services:
   api:
     <<: *hardened
     command: ["api"]
+    tmpfs: ["/tmp:size=64m"]  # room to decompress a UPX-packed sample
     environment:
       BEEFLAG_DASHBOARD_USER: ${BEEFLAG_DASHBOARD_USER:-admin}
       BEEFLAG_DASHBOARD_PASSWORD: ${BEEFLAG_DASHBOARD_PASSWORD:-}

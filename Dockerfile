@@ -19,8 +19,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     BEEFLAG_DASHBOARD_DIR=/app/dashboard \
     BEEFLAG_API_HOST=0.0.0.0
 
-# libnettle gives asyncssh the umac MACs, so the SSH handshake matches stock OpenSSH
-RUN apt-get update && apt-get install -y --no-install-recommends libnettle8 \
+# libnettle gives asyncssh the umac MACs, so the SSH handshake matches stock OpenSSH;
+# upx-ucl lets the API decompress UPX-packed samples (it never runs them)
+RUN apt-get update && apt-get install -y --no-install-recommends libnettle8 upx-ucl \
  && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --system --uid 10001 --user-group --home-dir /nonexistent --shell /usr/sbin/nologin beeflag \

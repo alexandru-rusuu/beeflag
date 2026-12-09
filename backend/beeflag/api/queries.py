@@ -10,6 +10,7 @@ from typing import Any
 
 from ..classify import HONEYPOT_CHECK, classify_command
 from ..samples import kinds as sample_kinds
+from ..samples import wallet_counts as sample_wallets
 
 RANGES = {"1h": 3600, "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "all": None}
 BUCKETS = {"1h": 60, "24h": 3600, "7d": 2 * 3600, "30d": 6 * 3600, "all": 86400}
@@ -526,6 +527,8 @@ def samples(conn: sqlite3.Connection, data_dir: Path, limit: int = 200) -> dict[
         "sha256": i["data"].get("sha256"), "method": i["data"].get("method"),
     } for i in items]
     found = sample_kinds(data_dir, sorted({r["sha256"] for r in rows if r["sha256"]}))
+    wallets = sample_wallets(data_dir, list(found))
     for row in rows:
         row["kind"] = found.get(row["sha256"] or "", "missing")
+        row["wallets"] = wallets.get(row["sha256"] or "", 0)
     return {"items": rows, "unique": len(found)}
