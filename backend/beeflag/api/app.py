@@ -30,6 +30,7 @@ from fastapi.staticfiles import StaticFiles
 from .. import __version__
 from ..config import Settings
 from ..geoip import GeoIP, download, enrich_pending, needs_update
+from ..samples import inspect as inspect_sample
 from ..store import connect
 from . import queries as q
 
@@ -215,6 +216,17 @@ def create_app(settings: Settings, *, enrich: bool = True) -> FastAPI:
         detail = q.ip_detail(db.conn(), ip)
         if detail is None:
             raise HTTPException(404, "IP not seen")
+        return detail
+
+    @app.get("/api/samples")
+    def samples(limit: Annotated[int, Query(ge=1, le=1000)] = 200) -> dict:
+        return q.samples(db.conn(), settings.data_dir, limit)
+
+    @app.get("/api/samples/{sha256}")
+    def sample(sha256: str) -> dict:
+        detail = inspect_sample(settings.data_dir, sha256)
+        if detail is None:
+            raise HTTPException(404, "sample not found")
         return detail
 
     @app.get("/api/events")

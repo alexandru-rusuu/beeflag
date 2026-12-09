@@ -54,6 +54,35 @@ def reads_stdin(command: str) -> bool:
     return bool(_STDIN_WRITERS.match(command))
 
 
+_INTERPRETERS = {"sh", "bash", "dash", "zsh", "ksh", "ash", "python", "python2", "python3",
+                 "perl", "php", "ruby", "node"}
+_PREFIXES = {"sudo", "env", "exec", "nohup", "busybox", "command"}
+_REDIRECT = re.compile(r"^\d*(?:[<>]|>>|&>)")
+_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def reads_script(command: str) -> bool:
+    """``ssh host bash -s < script.sh``: the program to run comes in on stdin."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    while words and (words[0] in _PREFIXES or _ASSIGNMENT.match(words[0])
+                     or (words[0].startswith("-") and len(words) > 1)):
+        words = words[1:]
+    if not words:
+        return False
+    name = words[0].rsplit("/", 1)[-1]
+    if name not in _INTERPRETERS and not re.fullmatch(r"python3\.\d+", name):
+        return False
+    args = [w for w in words[1:] if not _REDIRECT.match(w)]
+    if "-c" in args or ("-e" in args and name in {"perl", "ruby", "node"}):
+        return False
+    if "-s" in args or "-" in args:
+        return True
+    return not [a for a in args if not a.startswith("-")]
+
+
 def save_sample(data_dir: Path, data: bytes) -> str:
     sha256 = hashlib.sha256(data).hexdigest()
     directory = data_dir / "samples"

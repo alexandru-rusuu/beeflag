@@ -379,6 +379,11 @@ def _hex_addr(ip: str, port: int) -> str:
     return "".join(f"{p:02X}" for p in reversed(parts)) + f":{port:04X}"
 
 
+def _raw(text: str) -> bytes:
+    """The bytes behind a fake file: uploads are stored as latin-1, our own text as UTF-8."""
+    return text.encode("latin-1") if all(ord(ch) < 256 for ch in text) else text.encode()
+
+
 class FakeShell:
     """Answers shell commands for one SSH session."""
 
@@ -1619,7 +1624,7 @@ class FakeShell:
     def _wc(self, args: list[str], stdin: str) -> Result:
         flags = "".join(a[1:] for a in args if a.startswith("-"))
         text = self._input([a for a in args if not a.startswith("-")], stdin)
-        counts = {"l": text.count("\n"), "w": len(text.split()), "c": len(text.encode())}
+        counts = {"l": text.count("\n"), "w": len(text.split()), "c": len(_raw(text))}
         chosen = [c for c in "lwc" if c in flags] or ["l", "w", "c"]
         if len(chosen) == 1:
             return f"{counts[chosen[0]]}\n", "", 0
@@ -1815,7 +1820,7 @@ class FakeShell:
                 except ValueError:
                     raw = b""
                 return raw.decode("latin-1"), "base64: invalid input\n", 1
-        raw = data.encode("latin-1") if all(ord(ch) < 256 for ch in data) else data.encode()
+        raw = _raw(data)
         encoded = base64.b64encode(raw).decode()
         if not encoded:
             return "", "", 0
@@ -1930,12 +1935,12 @@ class FakeShell:
     def _hashsum(self, args: list[str], stdin: str, algorithm: str) -> Result:
         files = [a for a in args if not a.startswith("-")]
         if not files:
-            digest = hashlib.new(algorithm, stdin.encode()).hexdigest()
+            digest = hashlib.new(algorithm, _raw(stdin)).hexdigest()
             return f"{digest}  -\n", "", 0
         out = []
         for raw in files:
             content = self.fs.read(self._path(raw)) or ""
-            out.append(f"{hashlib.new(algorithm, content.encode()).hexdigest()}  {raw}\n")
+            out.append(f"{hashlib.new(algorithm, _raw(content)).hexdigest()}  {raw}\n")
         return "".join(out), "", 0
 
     def _apt(self, args: list[str], stdin: str) -> Result:

@@ -1,6 +1,6 @@
 import clsx from "clsx";
 import {
-  Activity, Crosshair, Globe, KeyRound, LayoutDashboard, SquareTerminal, TerminalSquare,
+  Activity, Crosshair, FileCode2, Globe, KeyRound, LayoutDashboard, SquareTerminal, TerminalSquare,
   type LucideIcon,
 } from "lucide-react";
 import type { ReactNode } from "react";
@@ -19,6 +19,7 @@ const NAV: { to: string; label: string; icon: LucideIcon }[] = [
   { to: "/credentials", label: "Credentials", icon: KeyRound },
   { to: "/commands", label: "Commands", icon: TerminalSquare },
   { to: "/http", label: "HTTP", icon: Globe },
+  { to: "/files", label: "Captured files", icon: FileCode2 },
   { to: "/attackers", label: "Attackers", icon: Crosshair },
 ];
 
