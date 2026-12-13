@@ -17,7 +17,14 @@
   <img src="https://img.shields.io/github/last-commit/alexandru-rusuu/beeflag?color=f5b301" alt="Last commit">
 </p>
 
-![BeeFlag overview](docs/screenshots/overview.png)
+<p align="center">
+  <b><a href="https://alexandru-rusuu.github.io/beeflag/">Open the live demo</a></b>
+  (generated attacks, nothing to install) ·
+  <a href="docs/FIELD-NOTES.md">What real attackers did</a> ·
+  <a href="#quick-start">Quick start</a>
+</p>
+
+[![BeeFlag overview](docs/screenshots/overview.png)](https://alexandru-rusuu.github.io/beeflag/)
 
 ## It gets tested by real honeypot detectors
 
@@ -82,15 +89,14 @@ $ f() { g "$@"; }; g() { echo "$# args, last: ${!#}"; }; f a 'b c'
 > The screenshots show demo data from the built-in simulator: documentation IP ranges and
 > fictional network names, never real addresses.
 
-## Quick start (local, with demo data)
+## Quick start
 
-**With Docker:**
+**With Docker** (x86-64 or ARM):
 
 ```bash
-git clone https://github.com/alexandru-rusuu/beeflag.git
-cd beeflag
-cp .env.example .env
-docker compose up -d --build
+mkdir beeflag && cd beeflag
+curl -O https://raw.githubusercontent.com/alexandru-rusuu/beeflag/main/docker-compose.yml
+docker compose up -d
 docker compose exec api beeflag simulate --days 14   # optional: two weeks of demo attacks
 ```
 
@@ -98,9 +104,10 @@ Open <http://localhost:8000>. The honeypots listen on ports 2222 (SSH) and 8080 
 try `ssh -p 2222 root@localhost` with the password `123456`, then run a few commands and
 watch them appear in *Live logs*.
 
-**Without Docker** (Python 3.11+ and Node 22+):
+**From source** (Python 3.11+ and Node 22+):
 
 ```bash
+git clone https://github.com/alexandru-rusuu/beeflag.git && cd beeflag
 python -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
 pip install -e "backend[api,dev]"
@@ -177,7 +184,8 @@ IP geolocation by [DB-IP](https://db-ip.com), licensed under
 
 Give the repo a star, so other people find it. Issues and PRs with new bait paths, exploit
 signatures or translations are welcome. The most useful report is a command that BeeFlag
-answers differently from a real Ubuntu server. The roadmap is in [docs/PLAN.md](docs/PLAN.md).
+answers differently from a real Ubuntu server; [CONTRIBUTING.md](CONTRIBUTING.md) shows
+where everything is. The roadmap is in [docs/PLAN.md](docs/PLAN.md).
 
 ## License
 
