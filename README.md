@@ -13,6 +13,8 @@
   <a href="https://github.com/alexandru-rusuu/beeflag/actions/workflows/ci.yml"><img src="https://github.com/alexandru-rusuu/beeflag/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/python-3.11%2B-3776ab" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/license-MIT-f5b301" alt="MIT license">
+  <a href="https://github.com/alexandru-rusuu/beeflag/stargazers"><img src="https://img.shields.io/github/stars/alexandru-rusuu/beeflag?style=flat&color=f5b301" alt="Stars"></a>
+  <img src="https://img.shields.io/github/last-commit/alexandru-rusuu/beeflag?color=f5b301" alt="Last commit">
 </p>
 
 ![BeeFlag overview](docs/screenshots/overview.png)
@@ -29,6 +31,17 @@
   terminal replay of each SSH session, attacker profiles and a live log stream.
 - **Threat data.** Location and network for every IP (DB-IP Lite, no account needed),
   malware URLs pulled out of commands, and a plain-text IP blocklist.
+
+### Why another honeypot?
+
+- Most honeypots are SSH-only or dreadfully boring to read. BeeFlag also runs an HTTP
+  sensor that recognises the exploit behind each request, and puts everything in one
+  dashboard you can actually follow: map, timeline, credentials, command replay.
+- `docker compose up` plus `beeflag simulate --days 14` gives you two weeks of realistic
+  demo traffic in one command, so you can look at the dashboard before exposing anything
+  to the internet.
+- Low-interaction by design: no command is executed, no collected URL is fetched, the
+  sensor container can run with no outbound network at all.
 
 | | |
 |---|---|
@@ -128,6 +141,12 @@ IP geolocation by [DB-IP](https://db-ip.com), licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Flags from
 [flag-icons](https://github.com/lipis/flag-icons), world map from
 [world-atlas](https://github.com/topojson/world-atlas) (Natural Earth).
+
+## If this is useful to you
+
+Give the repo a star — it is the only signal that decides whether BeeFlag keeps getting
+worked on. Issues and PRs with new bait paths, exploit signatures or translations are
+welcome; the roadmap is in [docs/PLAN.md](docs/PLAN.md).
 
 ## License
 
