@@ -5,8 +5,8 @@
 name: beeflag
 
 x-hardened: &hardened
-  image: beeflag:local
-  build: .
+  image: ghcr.io/alexandru-rusuu/beeflag:latest
+  build: .  # used with --build, or when the image can't be pulled
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]

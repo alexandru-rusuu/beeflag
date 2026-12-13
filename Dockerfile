@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # -- 1. build the dashboard ----------------------------------------------------------------
-FROM node:22-slim AS dashboard
+FROM --platform=$BUILDPLATFORM node:22-slim AS dashboard
 WORKDIR /src
 COPY dashboard/package.json dashboard/package-lock.json ./
 RUN npm ci --no-audit --no-fund
