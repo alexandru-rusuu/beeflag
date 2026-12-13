@@ -23,6 +23,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from .monero import is_address
+
 SHA256 = re.compile(r"[0-9a-f]{64}")
 MAX_TEXT = 256 * 1024  # characters of a script shown
 MAX_STRINGS = 400
@@ -55,6 +57,8 @@ _MINING_PORT = re.compile(
 _CONFIG = re.compile(rb'"(url|user|pass|rig-id|algo|coin|donate-level)"\s*:\s*'
                      rb'("[^"\x00\n]{0,200}"|-?\d{1,6}|true|false)')
 _CLI = re.compile(rb"(?:^|[\s\x00])(-o|--url|-u|--user|-p|--pass)[ =]([^\s\x00\"']{3,200})")
+
+_GO_MARKS = (b"goroutine ", b"GOMAXPROCS", b"runtime: ", b"GOROOT", b"go1.")
 
 _MACHINES = {
     0x02: "SPARC", 0x03: "x86", 0x08: "MIPS", 0x14: "PowerPC", 0x15: "PowerPC64",
@@ -136,7 +140,7 @@ def miner_iocs(data: bytes) -> dict[str, Any]:
             cli.append(entry)
     lowered = data.lower()
     return {
-        "wallets": _unique(_XMR.findall(data)),
+        "wallets": [w for w in _unique(_XMR.findall(data)) if is_address(w)],
         "pools": pools,
         "config": config,
         "cli": cli[:MAX_IOCS],
@@ -177,7 +181,9 @@ def elf_info(data: bytes) -> dict[str, Any] | None:
     info["sections"] = len(names)
     info["stripped"] = ".symtab" not in names
     info["go"] = (".gopclntab" in names or b"Go build ID:" in data[:1 << 20]
-                  or b"runtime.goexit" in data)
+                  or b"runtime.goexit" in data
+                  # no section table (stripped on purpose): the runtime's own messages stay
+                  or sum(mark in data for mark in _GO_MARKS) >= 2)
     upx = b"UPX!" in data[:4096] or b"$Info: This file is packed with the UPX" in data
     info["packer"] = "UPX" if upx else ("unknown (no section table)" if not names else None)
     return info

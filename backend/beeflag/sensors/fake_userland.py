@@ -11,7 +11,6 @@ import base64
 import hashlib
 import posixpath
 import random
-import shlex
 import string
 import time
 from collections.abc import Callable
@@ -693,8 +692,7 @@ def _wrapper(prog: str, skip_values: set[str] | None = None, positional: int = 0
             if prog in {"nice"}:
                 return "0\n", "", 0
             return _missing(prog)
-        out, status = sh.run(shlex.join(rest))
-        return out, "", status
+        return sh.invoke(rest, stdin)
 
     return run
 

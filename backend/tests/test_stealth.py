@@ -33,7 +33,9 @@ def test_proc_agrees_with_ps():
     pids = [p for p in run(shell, "ls /proc").split() if p.isdigit()]
     assert len(pids) > 50
     assert float(run(shell, "cat /proc/uptime").split()[0]) > 86400
-    assert run(shell, "cat /proc/self/status").startswith("Name:\tbash\n")
+    # /proc/self is whoever reads it: cat here, the shell itself for a redirection
+    assert run(shell, "cat /proc/self/status").startswith("Name:\tcat\n")
+    assert run(shell, "read -r line < /proc/self/status; echo $line") == "Name: bash\n"
     assert int(run(shell, "wc -l /proc/net/tcp | awk '{print $1}'")) > 1
 
 

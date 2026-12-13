@@ -1,4 +1,4 @@
-from beeflag.sensors.fake_shell import FakeShell, split_chain, unescape
+from beeflag.sensors.fake_shell import FakeShell, unescape
 
 
 def run(shell: FakeShell, line: str) -> str:
@@ -26,7 +26,7 @@ def test_chain_operators():
     shell = FakeShell()
     assert run(shell, "false && echo no || echo yes") == "yes\n"
     assert run(shell, "echo a; echo b") == "a\nb\n"
-    assert split_chain("echo 'a;b' ; ls") == [(None, "echo 'a;b' "), (";", " ls")]
+    assert run(shell, "echo 'a;b' ; echo c") == "a;b\nc\n"
 
 
 def test_echo_escapes_used_by_bots():

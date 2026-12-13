@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import re
 
+from .fake_sed import compile_regex
+
 MAX_STEPS = 200_000
 
 
@@ -394,7 +396,7 @@ class Awk:
         elif len(fs) == 1:
             parts = line.split(fs)
         else:
-            parts = re.split(fs, line)
+            parts = compile_regex(fs).split(line)
         self.fields = [line, *parts]
         self.vars["NF"] = float(len(parts))
 
@@ -483,7 +485,7 @@ class Awk:
         if kind in {"var", "field", "idx"}:
             return self.get(node)
         if kind == "regex":
-            return 1.0 if re.search(node[1], self.fields[0]) else 0.0
+            return 1.0 if compile_regex(node[1]).search(self.fields[0]) else 0.0
         if kind == "assign":
             _, op, target, value = node
             v = self.eval(value)
@@ -516,7 +518,7 @@ class Awk:
         if kind == "match":
             _, op, left, right = node
             pattern = right[1] if right[0] == "regex" else _str(self.eval(right))
-            hit = bool(re.search(pattern, _str(self.eval(left))))
+            hit = bool(compile_regex(pattern).search(_str(self.eval(left))))
             return 1.0 if hit == (op == "~") else 0.0
         if kind == "cmp":
             _, op, left, right = node
@@ -565,7 +567,8 @@ class Awk:
             return _sprintf(_str(values[0]), values[1:]) if values else ""
         if name == "split":
             sep = _str(values[2]) if len(values) > 2 else self.vars["FS"]
-            parts = _str(values[0]).split() if sep == " " else re.split(sep, _str(values[0]))
+            text = _str(values[0])
+            parts = text.split() if sep == " " else compile_regex(sep).split(text)
             target = args[1][1]
             self.arrays[target] = {str(i): p for i, p in enumerate(parts, 1)}
             return float(len(parts))
@@ -573,12 +576,12 @@ class Awk:
             pattern, repl = _str(values[0]), _str(values[1])
             target = args[2] if len(args) > 2 else ("field", ("lit", 0.0))
             text = _str(self.get(target))
-            new, n = re.subn(pattern, repl.replace("&", r"\g<0>"), text,
+            new, n = compile_regex(pattern).subn(repl.replace("&", r"\g<0>"), text,
                              count=0 if name == "gsub" else 1)
             self.put(target, new)
             return float(n)
         if name == "match":
-            m = re.search(_str(values[1]), _str(values[0]))
+            m = compile_regex(_str(values[1])).search(_str(values[0]))
             self.vars["RSTART"] = float(m.start() + 1) if m else 0.0
             self.vars["RLENGTH"] = float(len(m.group(0))) if m else -1.0
             return self.vars["RSTART"]

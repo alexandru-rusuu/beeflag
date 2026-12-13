@@ -8,7 +8,6 @@ next steps of the attack.
 
 from __future__ import annotations
 
-import ast
 import base64
 import fnmatch
 import hashlib
@@ -22,51 +21,25 @@ from collections.abc import Callable
 from ..honeytokens import Honeytokens
 from .fake_awk import run_awk
 from .fake_fs import ARCH, DREAM, KERNEL_RELEASE, KERNEL_VERSION, STEALTH, FakeFS, Machine
-from .fake_sed import SedError, run_sed
+from .fake_sed import SedError, compile_regex, run_sed, to_python_regex
 from .fake_userland import generic, userland
+from .shell_eval import (
+    MAX_LOOP,
+    MAX_STEPS,
+    Chunks,
+    Interpreter,
+    _echo,
+    _printf,
+    unescape_echo,
+)
 
-Result = tuple[str, str, int]  # stdout, stderr, exit status
+#: stdout (or ordered chunks of both streams), stderr, exit status
+Result = tuple[str | Chunks, str, int]
 
-_ESCAPES = re.compile(r"\\(x[0-9a-fA-F]{1,2}|0[0-7]{0,3}|[ntrabefv\\])")
-_SIMPLE_ESCAPES = {
-    "n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b", "f": "\f",
-    "v": "\v", "\\": "\\",
-}
-_VAR = re.compile(r"\$\{(#?)(\w+)(?::?-([^}]*))?\}|\$([A-Za-z_]\w*|[0-9]|\?|\$|#|@|\*)")
-#: "name() {", "name () {" or "function name {": the start of a shell function
-_FUNC_DEF = re.compile(
-    r"(?:function\s+([A-Za-z_][\w.:-]*)\s*(?:\(\s*\))?|([A-Za-z_][\w.:-]*)\s*\(\s*\))\s*(.*)",
-    re.S)
-_ASSIGN_END = re.compile(r"(?:^|[\s;&|(])[A-Za-z_]\w*=$")
-_UNQUOTED_SPECIAL = re.compile(r"([\\'\"|&;<>()`$*?\[\]{}])")
-_ARITH_OK = re.compile(r"[\d\s+\-*/%()<>=!&|^~?:]*")
 _SYMLINKS = {"/bin": "usr/bin", "/sbin": "usr/sbin", "/lib": "usr/lib",
              "/lib32": "usr/lib32", "/lib64": "usr/lib64", "/libx32": "usr/libx32"}
 
 
-def _arith(expr: str, env: dict[str, str]) -> str:
-    """Evaluate a bash $((...)) integer expression without ever running Python code."""
-    expr = re.sub(r"\$?\b([A-Za-z_]\w*)\b",
-                  lambda m: str(int(env.get(m.group(1), "0") or 0)
-                                if (env.get(m.group(1), "0") or "0").lstrip("-").isdigit()
-                                else 0), expr)
-    if not _ARITH_OK.fullmatch(expr) or len(expr) > 200:
-        return "0"
-    expr = expr.replace("&&", " and ").replace("||", " or ").replace("/", "//")
-    expr = re.sub(r"!(?!=)", " not ", expr)
-    try:
-        tree = ast.parse(expr.strip() or "0", mode="eval")
-        allowed = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare,
-                   ast.Constant, ast.operator, ast.unaryop, ast.boolop, ast.cmpop, ast.IfExp)
-        if not all(isinstance(n, allowed) for n in ast.walk(tree)):
-            return "0"
-        for n in ast.walk(tree):
-            if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Pow, ast.LShift)):
-                return "0"
-        value = eval(compile(tree, "<arith>", "eval"), {"__builtins__": {}}, {})  # noqa: S307
-        return str(int(value))
-    except Exception:  # noqa: BLE001
-        return "0"
 _MINER = re.compile(
     r"xmrig|xmr-?stak|minerd|cpuminer|nbminer|t-rex|lolminer|kdevtmpfsi|kinsing|c3pool|"
     r"moneroocean|nicehash|stratum\+(tcp|ssl)|--donate-level|\bminer\b|\.miner|\bmine\b",
@@ -74,15 +47,28 @@ _MINER = re.compile(
 )
 _STARTED = time.time()
 _BUILTINS = {
-    "cd", "echo", "printf", "export", "pwd", "history", "exit", "logout", "test", "[", "[[",
+    "cd", "echo", "printf", "export", "pwd", "history", "exit", "logout", "test", "[",
     "type", "command", "alias", "unalias", "unset", "set", "source", ".", "true", "false",
     "read", "kill", "ulimit", "umask", "wait", "trap", "shopt", "disown", "jobs", "bg", "fg",
     "hash", "help", "let", "local", "declare", "eval", "exec", "times", ":", "shift",
-    "return",
+    "return", "break", "continue", "builtin", "typeset", "readonly", "mapfile", "readarray",
+    "getopts", "pushd", "popd", "dirs", "enable", "bind", "complete", "compgen", "suspend",
 }
-_KEYWORDS = {"if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "}"}
-MAX_LOOP = 200  # iterations per loop, so "while true" cannot hang the session
+_KEYWORDS = {"if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "{", "}",
+             "case", "esac", "in", "function", "time", "!", "[[", "]]", "select"}
 _WIPE_TARGETS = {"/", "/*", "/.", "/..", "/bin", "/etc", "/usr", "/var", "/home", "/root", "/boot"}
+
+
+def unescape(text: str) -> str:
+    return unescape_echo(text)[0]
+
+
+def tokenize(text: str) -> list[str]:
+    """Words of ``text`` with quotes removed, for programs that split their own input."""
+    try:
+        return shlex.split(text)
+    except ValueError:  # unbalanced quotes: fall back to plain words
+        return text.split()
 
 
 def _duration(seconds: float) -> str:
@@ -90,229 +76,6 @@ def _duration(seconds: float) -> str:
         return f"{seconds:.1f}s"
     minutes, secs = divmod(int(seconds), 60)
     return f"{minutes}m {secs}s"
-
-
-def unescape(text: str) -> str:
-    def replace(match: re.Match[str]) -> str:
-        code = match.group(1)
-        if code[0] == "x":
-            return chr(int(code[1:], 16))
-        if code[0] == "0":
-            return chr(int(code[1:] or "0", 8) & 0xFF)
-        return _SIMPLE_ESCAPES[code]
-
-    return _ESCAPES.sub(replace, text)
-
-
-def _closing(text: str, start: int) -> int | None:
-    """Index of the ")" matching the "(" at ``text[start]``, honouring quotes; or None."""
-    depth, i, quote = 0, start, None
-    while i < len(text):
-        c = text[i]
-        if quote:
-            if c == quote:
-                quote = None
-            elif c == "\\" and quote == '"':
-                i += 1
-        elif c in "'\"":
-            quote = c
-        elif c == "\\":
-            i += 1
-        elif c == "(":
-            depth += 1
-        elif c == ")":
-            depth -= 1
-            if depth == 0:
-                return i
-        i += 1
-    return None
-
-
-def _split_unquoted(text: str, separators: tuple[str, ...]) -> list[tuple[str | None, str]]:
-    """Split ``text`` on any of ``separators`` outside quotes; keep the separator found."""
-    parts: list[tuple[str | None, str]] = []
-    buf: list[str] = []
-    quote: str | None = None
-    op: str | None = None
-    depth, backtick = 0, False
-    i = 0
-    while i < len(text):
-        c = text[i]
-        if quote:
-            buf.append(c)
-            if c == quote:
-                quote = None
-            elif c == "\\" and quote == '"' and i + 1 < len(text):
-                buf.append(text[i + 1])
-                i += 1
-        elif c in "'\"":
-            quote = c
-            buf.append(c)
-        elif c == "\\" and i + 1 < len(text):
-            buf.append(text[i : i + 2])
-            i += 1
-        elif c == "$" and text.startswith("$(", i):
-            depth += 1
-            buf.append("$(")
-            i += 1
-        elif c == ")" and depth:
-            depth -= 1
-            buf.append(c)
-        elif c == "`":
-            backtick = not backtick
-            buf.append(c)
-        elif depth or backtick:
-            buf.append(c)
-        else:
-            sep = next((s for s in separators if text.startswith(s, i)), None)
-            # "&" inside "2>&1", "&>" or ">&" is a redirection, not a separator
-            if sep == "&" and (
-                (buf and buf[-1].endswith(">")) or text.startswith("&>", i)
-            ):
-                sep = None
-            if sep:
-                parts.append((op, "".join(buf)))
-                buf, op = [], sep
-                i += len(sep)
-                continue
-            buf.append(c)
-        i += 1
-    parts.append((op, "".join(buf)))
-    return [(o, s) for o, s in parts if s.strip()]
-
-
-def split_chain(line: str) -> list[tuple[str | None, str]]:
-    return _split_unquoted(line, ("&&", "||", ";", "\n", "&"))
-
-
-def split_pipeline(segment: str) -> list[str]:
-    return [s for _, s in _split_unquoted(segment, ("|",))]
-
-
-def tokenize(text: str) -> list[str]:
-    lexer = shlex.shlex(text, posix=True, punctuation_chars="<>&")
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    try:
-        return list(lexer)
-    except ValueError:  # unbalanced quotes: fall back to plain words
-        return text.split()
-
-
-def _split_keywords(parts: list[tuple[str | None, str]]) -> list[tuple[str | None, str]]:
-    """Peel shell keywords off the front of each segment: "do echo x" -> "do", "echo x"."""
-    out: list[tuple[str | None, str]] = []
-    for op, text in parts:
-        rest = text.strip()
-        while True:
-            word, _, tail = rest.partition(" ")
-            if word in {"then", "do", "else", "{"} and tail.strip():
-                out.append((op, word))
-                op, rest = None, tail.strip()
-                continue
-            if word in {"if", "elif", "while", "until"} and tail.strip():
-                out.append((op, word))
-                op, rest = None, tail.strip()
-                break
-            if word in {"fi", "done"}:  # "done 2>/dev/null", "done < file": ignore the rest
-                rest = word
-            break
-        out.append((op, rest))
-    return out
-
-
-class _Parse:
-    """Turns a chain of segments into nested if/for/while nodes."""
-
-    def __init__(self, parts: list[tuple[str | None, str]]):
-        self.parts = _split_keywords(parts)
-        self.i = 0
-
-    def word(self) -> str:
-        if self.i >= len(self.parts):
-            return ""
-        return self.parts[self.i][1].split(" ", 1)[0]
-
-    def block(self, stop: set[str]) -> list[tuple[str | None, tuple]]:
-        items: list[tuple[str | None, tuple]] = []
-        while self.i < len(self.parts) and self.word() not in stop:
-            op, text = self.parts[self.i]
-            word = self.word()
-            if word not in _KEYWORDS and (fn := _FUNC_DEF.fullmatch(text.strip())):
-                self.i += 1
-                items.append((op, self._function(fn.group(1) or fn.group(2), fn.group(3))))
-            elif word == "if":
-                self.i += 1
-                items.append((op, self._if()))
-            elif word in {"while", "until"}:
-                self.i += 1
-                cond = self.block({"do"})
-                body = self._do_body()
-                items.append((op, ("while", cond, body, word == "until")))
-            elif word == "for":
-                self.i += 1
-                header = text[3:].strip()
-                var, _, words = header.partition(" ")
-                words = words.strip()
-                words = words[2:].strip() if words.startswith("in") else ""
-                items.append((op, ("for", var, words, self._do_body())))
-            elif word == "{":
-                self.i += 1
-                body = self.block({"}"})
-                redirects = ""
-                if self.word() == "}":
-                    redirects = self.parts[self.i][1].strip()[1:].strip()
-                    self.i += 1
-                items.append((op, ("group", body, redirects)))
-            elif word in _KEYWORDS:  # stray keyword: bash says it is a syntax error
-                self.i += 1
-                items.append((op, ("error", word)))
-            else:
-                self.i += 1
-                items.append((op, ("cmd", text)))
-        return items
-
-    def _expect(self, word: str) -> None:
-        if self.word() == word:
-            self.i += 1
-
-    def _do_body(self) -> list:
-        self._expect("do")
-        body = self.block({"done"})
-        self._expect("done")
-        return body
-
-    def _function(self, name: str, rest: str) -> tuple:
-        rest = rest.strip()
-        if not rest and self.word() == "{":  # the body opens on the next line
-            self.i += 1
-        elif rest.startswith("{"):
-            inner = rest[1:].strip()
-            if inner:
-                self.parts[self.i:self.i] = _split_keywords([(None, inner)])
-        else:
-            return ("error", rest.split(" ", 1)[0] if rest else "newline")
-        body = self.block({"}"})
-        self._expect("}")
-        return ("func", name, body)
-
-    def _if(self) -> tuple:
-        branches = []
-        cond = self.block({"then"})
-        self._expect("then")
-        body = self.block({"elif", "else", "fi"})
-        branches.append((cond, body))
-        other: list = []
-        while self.word() == "elif":
-            self.i += 1
-            cond = self.block({"then"})
-            self._expect("then")
-            branches.append((cond, self.block({"elif", "else", "fi"})))
-        if self.word() == "else":
-            self.i += 1
-            other = self.block({"fi"})
-        self._expect("fi")
-        return ("if", branches, other)
 
 
 _KTHREADS = [
@@ -406,10 +169,12 @@ def _raw(text: str) -> bytes:
     return text.encode("latin-1") if all(ord(ch) < 256 for ch in text) else text.encode()
 
 
-class FakeShell:
-    """Answers shell commands for one SSH session."""
+class FakeShell(Interpreter):
+    """Answers shell commands for one SSH session.
 
-    MAX_DEPTH = 4
+    The language (quoting, pipes, loops, functions) lives in :class:`Interpreter`; this
+    class is the machine around it: what each program prints and which files exist.
+    """
 
     def __init__(self, hostname: str = "srv-prod-01", username: str = "root",
                  client_ip: str = "10.0.0.2", *, honeytokens: Honeytokens | None = None,
@@ -423,9 +188,6 @@ class FakeShell:
         self.m: Machine = machine or (DREAM if troll else STEALTH)
         #: ``fs`` lets an attacker who comes back find the files they left last time
         self.fs = fs if fs is not None else FakeFS(hostname, username, honeytokens, self.m)
-        #: whether stdout is a terminal (ls prints one name per line into a pipe)
-        self._tty = True
-        self._last_stage = True
         #: extra seconds the SSH server should wait before showing the last output
         #: (troll mode: downloads crawl, "rm -rf /" takes its time)
         self.pending_delay = 0.0
@@ -438,9 +200,6 @@ class FakeShell:
             "PWD": self.cwd, "LANG": "C.UTF-8", "TERM": "xterm-256color",
             "HOSTNAME": hostname, "SHLVL": "1",
         }
-        self.history: list[str] = []
-        self.exited = False
-        self.last_status = 0
         # the same host must report the same uptime on every visit
         seed = random.Random(f"{hostname}:boot")
         self.boot_time = _STARTED - seed.randint(20, 60) * 86400 - seed.randint(0, 86400)
@@ -448,20 +207,7 @@ class FakeShell:
         self.session_pid = 0
         self.processes = _process_table(self, seed)
         self._register_proc()
-        #: $$ of the shell running right now; "sh -c" gets a fresh one
-        self.pid = self.session_pid
-        self._next_pid = self.session_pid + 40
-        #: $0 and $1.. ("set --", "sh -c cmd a b", function arguments)
-        self.arg0 = "-bash"
-        self.positional: list[str] = []
-        self.functions: dict[str, list] = {}
-        self._calls = 0
-        #: exit status given to "return", until the function call unwinds
-        self._returning: int | None = None
-        self._depth = 0
-        self._steps = 0
-        #: stdin of an exec request ("cat > x" with a file piped in), used once
-        self.pending_stdin: str | None = None
+        self._init_interpreter(self.session_pid)
         self.commands: dict[str, Callable[[list[str], str], Result]] = self._command_table()
 
     # -- public API ------------------------------------------------------------------------
@@ -523,14 +269,19 @@ class FakeShell:
             fs.dynamic[f"/proc/{pid}/cmdline"] = (
                 lambda c=cmd: "" if c.startswith("[") else c.replace(" ", "\0") + "\0")
             fs.dynamic[f"/proc/{pid}/comm"] = lambda n=name: n[:15] + "\n"
+            user = proc["user"]
+            fs.dynamic[f"/proc/{pid}/stat"] = (
+                lambda n=name, p=pid: self._proc_pid_stat(p, n))
             fs.dynamic[f"/proc/{pid}/status"] = (
-                lambda n=name, p=pid, u=proc["user"]: f"Name:\t{n[:15]}\nState:\tS (sleeping)\n"
-                f"Pid:\t{p}\nPPid:\t{1 if p > 2 else 0}\nUid:\t"
-                f"{0 if u == 'root' else 1000}\nThreads:\t1\n")
+                lambda n=name, p=pid, u=user: self._proc_pid_status(p, n, u))
         fs.dirs.add("/proc/self")
-        for name in ("cmdline", "comm", "status"):
-            fs.dynamic[f"/proc/self/{name}"] = fs.dynamic[f"/proc/{self.session_pid}/{name}"]
+        #: the process /proc/self points at: "cat /proc/self/stat" shows cat, not the shell
+        self._reader = (self.session_pid, "bash")
         fs.dynamic.update({
+            "/proc/self/cmdline": lambda: self._reader[1] + "\0",
+            "/proc/self/comm": lambda: self._reader[1][:15] + "\n",
+            "/proc/self/stat": lambda: self._proc_pid_stat(*self._reader),
+            "/proc/self/status": lambda: self._proc_pid_status(*self._reader, self.username),
             "/proc/uptime": self._proc_uptime,
             "/proc/loadavg": lambda: f"0.08 0.03 0.01 1/{len(self.processes)} "
                                      f"{self.session_pid + 40}\n",
@@ -538,6 +289,55 @@ class FakeShell:
             "/proc/net/dev": self._proc_net_dev,
             "/proc/stat": self._proc_stat,
         })
+
+    def _parent_of(self, pid: int) -> int:
+        if pid <= 2:
+            return 0
+        if pid < self.session_pid - 3:
+            return 2 if any(p["pid"] == pid and p["kernel"] for p in self.processes) else 1
+        if pid == self.session_pid:
+            return pid - 1
+        return 1 if pid < self.session_pid else self.pid if pid != self.pid else self.session_pid
+
+    def _proc_pid_stat(self, pid: int, name: str) -> str:
+        """/proc/<pid>/stat: 52 fields, the pid first. Scripts compare it with $$."""
+        parent = self._parent_of(pid)
+        ticks = int((time.time() - self.boot_time) * 100)
+        running = pid == self._reader[0]
+        fields = [pid, f"({name[:15]})", "R" if running else "S", parent, pid, self.session_pid,
+                  34816, pid, 4194304, 121, 0, 0, 0, 0, 0, 0, 0, 20, 0, 1, 0,
+                  ticks if pid >= self.session_pid else 100 + pid, 3158016, 237,
+                  18446744073709551615, 94387283083264, 94387283101833, 140727913862224,
+                  0, 0, 0, 0, 0, 0, 0, 0, 0, 17, pid % self.m.cpus, 0, 0, 0, 0, 0,
+                  94387283117200, 94387283118728, 94387308056576, 140727913869857,
+                  140727913869877, 140727913869877, 140727913873387, 0]
+        return " ".join(str(f) for f in fields) + "\n"
+
+    def _proc_pid_status(self, pid: int, name: str, user: str) -> str:
+        uid = 0 if user == "root" else 1000
+        kernel = any(p["pid"] == pid and p["kernel"] for p in self.processes)
+        state = "R (running)" if pid == self._reader[0] else "S (sleeping)"
+        ids = "\t".join([str(uid)] * 4)
+        caps = "000001ffffffffff" if uid == 0 else "0000000000000000"
+        memory = "" if kernel else (
+            "VmPeak:\t    8916 kB\nVmSize:\t    8916 kB\nVmLck:\t       0 kB\n"
+            "VmPin:\t       0 kB\nVmHWM:\t    5444 kB\nVmRSS:\t    5444 kB\n"
+            "VmData:\t    1140 kB\nVmStk:\t     132 kB\nVmExe:\t     888 kB\n"
+            "VmLib:\t    1796 kB\nVmPTE:\t      60 kB\nVmSwap:\t       0 kB\n")
+        cpus = self.m.cpus
+        return (f"Name:\t{name[:15]}\nUmask:\t0022\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\n"
+                f"Pid:\t{pid}\nPPid:\t{self._parent_of(pid)}\nTracerPid:\t0\nUid:\t{ids}\n"
+                f"Gid:\t{ids}\nFDSize:\t256\nGroups:\t{uid} \nNStgid:\t{pid}\nNSpid:\t{pid}\n"
+                f"NSpgid:\t{pid}\nNSsid:\t{min(pid, self.session_pid)}\n{memory}Threads:\t1\n"
+                f"SigQ:\t0/{self.m.mem_kb // 256}\nSigPnd:\t0000000000000000\n"
+                "ShdPnd:\t0000000000000000\nSigBlk:\t0000000000000000\n"
+                "SigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\n"
+                f"CapInh:\t0000000000000000\nCapPrm:\t{caps}\nCapEff:\t{caps}\n"
+                "CapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\n"
+                "Seccomp:\t0\nSeccomp_filters:\t0\n"
+                "Speculation_Store_Bypass:\tthread vulnerable\n"
+                f"Cpus_allowed:\t{(1 << min(cpus, 32)) - 1:x}\nCpus_allowed_list:\t0-{cpus - 1}\n"
+                "voluntary_ctxt_switches:\t62\nnonvoluntary_ctxt_switches:\t3\n")
 
     def _proc_uptime(self) -> str:
         up = time.time() - self.boot_time
@@ -570,318 +370,38 @@ class FakeShell:
                 f"  eth0: {up * 7313:>8} {up * 3:>7}    0    0    0     0          0         0 "
                 f"{up * 2287:>8} {up * 2:>7}    0    0    0     0       0          0\n")
 
-    def run(self, line: str) -> tuple[str, int]:
-        """Run one command line; return what the terminal shows and the exit status."""
-        if self._depth == 0 and line.strip():
-            self.history.append(line)
-        self._depth += 1
-        try:
-            if self._depth > self.MAX_DEPTH + 2:
-                return "", 0
-            self._steps = 0 if self._depth == 1 else self._steps
-            return self._exec(_Parse(split_chain(line)).block(set()))
-        finally:
-            self._depth -= 1
+    # -- programs --------------------------------------------------------------------------
 
-    def _exec(self, items: list) -> tuple[str, int]:
-        output: list[str] = []
-        status = self.last_status
-        for op, node in items:
-            if self._stopped():
-                break
-            if (op == "&&" and status != 0) or (op == "||" and status == 0):
-                continue
-            out, status = self._exec_node(node)
-            self.last_status = status
-            output.append(out)
-        return "".join(output), status
-
-    def _stopped(self) -> bool:
-        return self.exited or self._returning is not None
-
-    def _exec_node(self, node: tuple) -> tuple[str, int]:
-        self._steps += 1
-        if self._steps > MAX_LOOP * 5:
-            return "", 1
-        kind = node[0]
-        if kind == "cmd":
-            return self._run_pipeline(self._substitute(node[1]))
-        if kind == "if":
-            for cond, body in node[1]:
-                out, status = self._exec(cond)
-                if status == 0:
-                    more, status = self._exec(body)
-                    return out + more, status
-                if self._stopped():
-                    return out, status
-            if node[2]:
-                return self._exec(node[2])
-            return "", 0
-        if kind == "for":
-            _, var, words, body = node
-            output, status = [], 0
-            for word in tokenize(self._substitute(words))[:MAX_LOOP]:
-                self.env[var] = word
-                out, status = self._exec(body)
-                output.append(out)
-                if self._stopped():
-                    break
-            return "".join(output), status
-        if kind == "while":
-            _, cond, body, until = node
-            output, status = [], 0
-            for _ in range(MAX_LOOP):
-                out, cstatus = self._exec(cond)
-                output.append(out)
-                if (cstatus == 0) == until or self._stopped():
-                    break
-                out, status = self._exec(body)
-                output.append(out)
-            return "".join(output), status
-        if kind == "group":
-            out, status = self._exec(node[1])
-            if node[2]:
-                _, redirects = self._parse_redirects(tokenize(self._substitute(node[2])))
-                out, err, _ = self._apply_redirects(out, "", status, redirects)
-                out = err + out
-            return out, status
-        if kind == "func":
-            self.functions[node[1]] = node[2]
-            return "", 0
-        return f"-bash: syntax error near unexpected token `{node[1]}'\n", 2
-
-    def _call(self, name: str, args: list[str]) -> tuple[str, int]:
-        """Run a shell function with its own $1.. ; "return" ends it early."""
-        if self._calls >= self.MAX_DEPTH * 4:  # "f() { f; }; f" must not hang the sensor
-            return f"-bash: {name}: maximum function nesting level exceeded (16)\n", 1
-        saved = self.positional
-        self.positional = list(args)
-        self._calls += 1
-        try:
-            out, status = self._exec(self.functions[name])
-        finally:
-            self._calls -= 1
-            self.positional = saved
-        if self._returning is not None:
-            status, self._returning = self._returning, None
-        return out, status
-
-    def _subshell(self, script: str, arg0: str, args: list[str]) -> tuple[str, int]:
-        """A child shell ("sh -c", "bash script"): its own $$, $0, $@, functions and exit."""
-        saved = (self.pid, self.arg0, self.positional, self.functions, self.exited)
-        self._next_pid += random.randint(1, 4)
-        self.pid = self._next_pid
-        self.arg0, self.positional = arg0, list(args)
-        self.functions = dict(self.functions)
-        self.exited = False
-        try:
-            return self.run(script)
-        finally:
-            self.pid, self.arg0, self.positional, self.functions, self.exited = saved
-
-    # -- parsing ---------------------------------------------------------------------------
-
-    def _substitute(self, line: str) -> str:
-        """Expand $(...), `...`, $((...)), variables and ~ the way bash would."""
-        if self._depth > self.MAX_DEPTH:
-            return line
-        out: list[str] = []
-        i, n, dq = 0, len(line), False
-
-        def insert(value: str) -> None:
-            if dq:
-                out.append(value.replace("\\", "\\\\").replace('"', '\\"'))
-            elif _ASSIGN_END.search("".join(out[-64:])):
-                out.append(shlex.quote(value))
-            else:  # unquoted: word splitting, nothing in it is shell syntax any more
-                out.append(_UNQUOTED_SPECIAL.sub(r"\\\1", " ".join(value.split())))
-
-        while i < n:
-            c = line[i]
-            if c == "'" and not dq:
-                end = line.find("'", i + 1)
-                end = n - 1 if end == -1 else end
-                out.append(line[i:end + 1])
-                i = end + 1
-            elif c == "\\" and i + 1 < n:
-                out.append(line[i:i + 2])
-                i += 2
-            elif c == '"':
-                dq = not dq
-                out.append(c)
-                i += 1
-            elif line.startswith("$((", i):
-                inner = _closing(line, i + 2)
-                outer = _closing(line, i + 1)
-                if inner is not None and outer == inner + 1:
-                    out.append(_arith(self._substitute(line[i + 3:inner]), self.env))
-                    i = outer + 1
-                else:
-                    i = self._command_subst(line, i, outer, insert, out)
-            elif line.startswith("$(", i):
-                i = self._command_subst(line, i, _closing(line, i + 1), insert, out)
-            elif c == "`":
-                end = line.find("`", i + 1)
-                if end == -1:
-                    out.append(line[i:])
-                    break
-                insert(self.run(line[i + 1:end])[0].rstrip("\n"))
-                i = end + 1
-            elif c == "$" and (match := _VAR.match(line, i)):
-                insert(self._variable(match))
-                i = match.end()
-            elif (c == "~" and not dq and (i == 0 or line[i - 1] in " \t=:")
-                  and (i + 1 == n or line[i + 1] in "/ \t;|&)")):
-                out.append(self.home)
-                i += 1
-            else:
-                out.append(c)
-                i += 1
-        return "".join(out)
-
-    def _command_subst(self, line: str, i: int, end: int | None,
-                       insert: Callable[[str], None], out: list[str]) -> int:
-        if end is None:  # unbalanced: leave it as typed
-            out.append(line[i:])
-            return len(line)
-        insert(self.run(line[i + 2:end])[0].rstrip("\n"))
-        return end + 1
-
-    def _variable(self, match: re.Match[str]) -> str:
-        length, name, default, plain = match.groups()
-        name = name or plain
-        if name == "?":
-            return str(self.last_status)
-        if name == "$":
-            return str(self.pid)
-        if name == "#":
-            return str(len(self.positional))
-        if name in {"@", "*"}:
-            return " ".join(self.positional)
-        if name.isdigit():
-            index = int(name)
-            value = self.arg0 if index == 0 else (
-                self.positional[index - 1] if index <= len(self.positional) else "")
-        else:
-            value = self.env.get(name, "")
-        if length:
-            return str(len(value))
-        if not value and default is not None:
-            return self._substitute(default)
-        return value
-
-    def _run_pipeline(self, segment: str) -> tuple[str, int]:
-        # data the client piped into "ssh host 'cat > x'" goes to the first command reading it
-        stdin, self.pending_stdin = self.pending_stdin or "", None
-        errors, status = [], 0
-        stages = split_pipeline(segment)
-        for index, stage in enumerate(stages):
-            self._last_stage = index == len(stages) - 1
-            stdin, err, status = self._run_simple(stage, stdin)
-            errors.append(err)
-        self._last_stage = True
-        return "".join(errors) + stdin, status
-
-    def _run_simple(self, stage: str, stdin: str) -> Result:
-        tokens = tokenize(stage.strip())
-        if not tokens or tokens[0].startswith("#"):
-            return "", "", 0
-        args, redirects = self._parse_redirects(tokens)
-        self._tty = self._last_stage and not redirects["stdout"] and self._depth <= 1
-        for path in redirects["stdin"]:
-            stdin = self.fs.read(self._path(path)) or ""
-
-        while args and re.fullmatch(r"[A-Za-z_]\w*=.*", args[0]):
-            name, _, value = args.pop(0).partition("=")
-            if not args:
-                self.env[name] = value
-        while args and args[0] in {"sudo", "nohup", "exec", "time", "command"}:
-            if args[0] == "command" and len(args) > 1 and args[1] in {"-v", "-V"}:
-                break
-            args.pop(0)
-            while args and args[0].startswith("-") and args[0] != "-v":
-                args.pop(0)
-        if redirects["net"]:
-            target = redirects["net"][0]
-            return "", ("-bash: connect: Connection refused\n"
-                        f"-bash: {target}: Connection refused\n"), 1
-        if not args:
-            return "", "", 0
-
-        name = args[0]
-        if name in self.functions:
-            out, status = self._call(name, args[1:])
-            return self._apply_redirects(out, "", status, redirects)
-        program = name.rsplit("/", 1)[-1]
+    def _run_program(self, name: str, program: str, args: list[str], stdin: str) -> Result:
+        """Answer for anything that is not a function or one of the interpreter's builtins."""
         handler = self.commands.get(program)
-        if handler is not None and program not in _BUILTINS and self._where(name) is None:
-            handler = None  # e.g. busybox or tftp: not on a stock Ubuntu server
-        if handler is None and self._where(name) is not None:
-            out, err, status = generic(self, program, args[1:], stdin)
-        elif handler is None:
-            out, err, status = self._run_unknown(name, args[1:])
-        else:
-            try:
-                out, err, status = handler(args[1:], stdin)
-            except Exception:
-                out, err, status = "", f"-bash: {program}: Segmentation fault\n", 139
-        return self._apply_redirects(out, err, status, redirects)
+        builtin = program in _BUILTINS
+        installed = self._where(name) is not None
+        if not builtin:
+            self._next_pid += random.randint(1, 3)
+            self._reader = (self._next_pid, program)
+        try:
+            if "/" in name and self._path(name) in self.fs.files:  # written by the attacker
+                return self._run_unknown(name, args)
+            if handler is not None and (builtin or installed):
+                return handler(args, stdin)
+            if installed:
+                return generic(self, program, args, stdin)
+            return self._run_unknown(name, args)
+        except RecursionError:
+            raise
+        except Exception:  # an odd argument must never end the session
+            return "", f"-bash: {program}: Segmentation fault\n", 139
+        finally:
+            self._reader = (self.pid, "sh" if self.dash else "bash")
 
-    def _parse_redirects(self, tokens: list[str]) -> tuple[list[str], dict[str, list]]:
-        args: list[str] = []
-        redirects: dict[str, list] = {"stdout": [], "stderr": [], "stdin": [], "merge": [],
-                                      "net": []}
-        i = 0
-        while i < len(tokens):
-            tok = tokens[i]
-            fd = None
-            if tok.isdigit() and i + 1 < len(tokens) and tokens[i + 1] in {
-                    ">", ">>", ">&", "<", "<>", "<&"}:
-                fd, i = tok, i + 1
-                tok = tokens[i]
-            if fd not in {None, "0", "1", "2"} or tok in {"<>", "<&"}:
-                target = tokens[i + 1] if i + 1 < len(tokens) else ""
-                i += 2
-                if target.startswith(("/dev/tcp/", "/dev/udp/")):
-                    redirects["net"].append(target)
-                continue
-            if tok in {">", ">>", "&>", "&>>", ">&"}:
-                target = tokens[i + 1] if i + 1 < len(tokens) else ""
-                i += 2
-                append = tok.endswith(">>")
-                if tok == ">&":
-                    if fd == "2" and target == "1":
-                        redirects["merge"].append(True)
-                    elif target.isdigit() and target not in {"1", "2"}:
-                        redirects["stdout"].append(("/dev/null", False))
-                    continue
-                if tok.startswith("&"):
-                    redirects["stdout"].append((target, append))
-                    redirects["stderr"].append((target, append))
-                elif fd == "2":
-                    redirects["stderr"].append((target, append))
-                else:
-                    redirects["stdout"].append((target, append))
-                continue
-            if tok == "<":
-                if i + 1 < len(tokens):
-                    redirects["stdin"].append(tokens[i + 1])
-                i += 2
-                continue
-            args.append(tok)
-            i += 1
-        return args, redirects
-
-    def _apply_redirects(self, out: str, err: str, status: int, redirects: dict) -> Result:
-        if redirects["merge"]:
-            out, err = out + err, ""
-        for target, append in redirects["stdout"]:
-            if target != "/dev/null":
-                self.fs.write(self._path(target), out, append=append)
-            out = ""
-        if redirects["stderr"]:
-            err = ""
-        return out, err, status
+    def invoke(self, args: list[str], stdin: str) -> Result:
+        """Run one program for a wrapper (timeout, nice, xargs, env): no shell syntax."""
+        self._steps += 1
+        if self._steps > MAX_STEPS:
+            self._aborted = True
+            return "", "", 1
+        return self._run_program(args[0], args[0].rsplit("/", 1)[-1], list(args[1:]), stdin)
 
     def _path(self, path: str) -> str:
         return FakeFS.resolve(self.cwd, path, self.home)
@@ -893,11 +413,27 @@ class FakeShell:
         if "/" in name:
             path = self._path(name)
             if self.fs.is_file(path):
-                return "", "", 0  # an "executed" dropped file quietly does nothing
+                return self._execute(name, path, args)
             if self.fs.is_dir(path):
                 return "", f"-bash: {name}: Is a directory\n", 126
             return "", f"-bash: {name}: No such file or directory\n", 127
-        return "", f"{name}: command not found\n", 127
+        if self.dash:
+            return "", f"-bash: {name}: not found\n", 127
+        if self.arg0.startswith("-"):  # Ubuntu's command-not-found helper drops the prefix
+            return "", f"{name}: command not found\n", 127
+        return "", f"-bash: {name}: command not found\n", 127
+
+    def _execute(self, name: str, path: str, args: list[str]) -> Result:
+        """A dropped file: shell scripts go through the fake shell, binaries do nothing."""
+        text = self.fs.read(path) or ""
+        first = text.partition("\n")[0]
+        if not text.strip() or "\0" in text[:4096] or text.startswith("\x7fELF"):
+            return "", "", 0
+        if first.startswith("#!") and not re.search(r"\b(?:ba|da|a)?sh\b", first):
+            return "", "", 0  # python, perl...
+        dash = first.startswith("#!") and not re.search(r"\bbash\b", first)
+        chunks, status = self._subshell(text, name, args, dash=dash)
+        return chunks, "", status
 
     # -- commands --------------------------------------------------------------------------
 
@@ -905,23 +441,18 @@ class FakeShell:
         silent = {
             "true", ":", "chmod", "chown", "chgrp", "chattr", "sync", "sleep", "kill",
             "pkill", "killall", "service", "systemctl", "ufw", "setenforce",
-            "unset", "alias", "ulimit", "clear", "reset", "source", ".", "disown", "wait",
-            "trap", "set", "shopt", "umask", "chpasswd", "usermod", "useradd", "nano", "vi",
-            "vim", "perl", "python", "python3", "php", "screen", "tmux", "logger",
+            "alias", "unalias", "ulimit", "clear", "reset", "disown", "jobs", "bg", "fg",
+            "hash", "bind", "complete", "enable", "shopt", "umask", "chpasswd", "usermod",
+            "useradd", "nano", "vi", "vim", "perl", "python", "python3", "php", "screen",
+            "tmux", "logger",
         }
         table: dict[str, Callable[[list[str], str], Result]] = {
             name: (lambda args, stdin: ("", "", 0)) for name in silent
         }
         table.update({
             "false": lambda a, s: ("", "", 1),
-            "set": self._set,
-            "shift": self._shift,
-            "return": self._return,
-            "local": self._local,
-            "declare": self._local,
-            "unset": self._unset,
-            "echo": self._echo,
-            "printf": self._printf,
+            "echo": lambda a, s: self._builtin(_echo, a),  # /bin/echo, busybox echo
+            "printf": lambda a, s: self._builtin(_printf, a),
             "uname": self._uname,
             "whoami": lambda a, s: (self.username + "\n", "", 0),
             "id": self._id,
@@ -942,7 +473,6 @@ class FakeShell:
             "find": self._find,
             "test": self._test,
             "[": self._test,
-            "[[": self._test,
             "stat": self._stat,
             "readlink": lambda a, s: ("/usr/bin/bash\n" if a and "exe" in a[-1] else "", "",
                                       0 if a and "exe" in a[-1] else 1),
@@ -954,8 +484,7 @@ class FakeShell:
             "top": self._top,
             "history": self._history,
             "env": self._env,
-            "printenv": self._env,
-            "export": self._export,
+            "printenv": self._printenv,
             "which": self._which,
             "type": lambda a, s: self._which(a, s, "type"),
             "command": lambda a, s: self._which(a, s, "command"),
@@ -973,7 +502,8 @@ class FakeShell:
             "dash": self._sh,
             "busybox": self._busybox,
             "grep": self._grep,
-            "egrep": self._grep,
+            "egrep": lambda a, s: self._grep(["-E", *a], s),
+            "fgrep": lambda a, s: self._grep(["-F", *a], s),
             "wc": self._wc,
             "head": self._head,
             "tail": self._tail,
@@ -981,10 +511,10 @@ class FakeShell:
             "sed": self._sed,
             "base64": self._base64,
             "cut": self._cut,
-            "sort": lambda a, s: ("".join(sorted(s.splitlines(keepends=True))), "", 0),
+            "sort": self._sort,
             "uniq": self._uniq,
             "tr": self._tr,
-            "xargs": lambda a, s: ("", "", 0),
+            "xargs": self._xargs,
             "dd": self._dd,
             "passwd": lambda a, s: ("New password: \nRetype new password: \n"
                                     "passwd: password updated successfully\n", "", 0),
@@ -1009,8 +539,6 @@ class FakeShell:
             "ncat": lambda a, s: ("", "", 1),
             "telnet": lambda a, s: ("", "telnet: Unable to connect to remote host: "
                                     "Connection timed out\n", 1),
-            "exit": self._exit,
-            "logout": self._exit,
             "locale": lambda a, s: ("LANG=C.UTF-8\nLC_ALL=\n", "", 0),
             "arch": lambda a, s: (ARCH + "\n", "", 0),
             "lspci": self._lspci,
@@ -1026,28 +554,9 @@ class FakeShell:
             table.setdefault(name, handler)
         return table
 
-    def _echo(self, args: list[str], stdin: str) -> Result:
-        newline, escapes = True, False
-        while args and re.fullmatch(r"-[neE]+", args[0]):
-            flags = args.pop(0)[1:]
-            newline = newline and "n" not in flags
-            escapes = "e" in flags or (escapes and "E" not in flags)
-        text = " ".join(args)
-        if escapes:
-            text = unescape(text)
-        return text + ("\n" if newline else ""), "", 0
-
-    def _printf(self, args: list[str], stdin: str) -> Result:
-        if not args:
-            return "", "printf: usage: printf [-v var] format [arguments]\n", 2
-        fmt, rest = args[0], list(args[1:])
-
-        def fill(match: re.Match[str]) -> str:
-            if match.group(0) == "%%":
-                return "%"
-            return rest.pop(0) if rest else ""
-
-        return unescape(re.sub(r"%%|%[-+ 0-9.]*[sdbxiuc]", fill, fmt)), "", 0
+    def _builtin(self, function: Callable, args: list[str]) -> Result:
+        chunks, status = function(self, args)
+        return chunks, "", status
 
     def _uname(self, args: list[str], stdin: str) -> Result:
         parts = {"s": "Linux", "n": self.hostname, "r": KERNEL_RELEASE, "v": KERNEL_VERSION,
@@ -1293,7 +802,21 @@ class FakeShell:
                 f"MiB Mem : {total / 1024:9.1f} total, {free / 1024:9.1f} free, "
                 f"{used / 1024:9.1f} used, {cache / 1024:9.1f} buff/cache\n"
                 f"MiB Swap:      0.0 total,      0.0 free,      0.0 used. "
-                f"{avail / 1024:9.1f} avail Mem\n", "", 0)
+                f"{avail / 1024:9.1f} avail Mem\n\n"
+                "    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND\n"
+                + "".join(self._top_row(p, total) for p in self.processes), "", 0)
+
+    @staticmethod
+    def _top_row(proc: dict, total: int) -> str:
+        name = proc["cmd"].strip("[]") if proc["kernel"] else \
+            proc["cmd"].split()[0].rsplit("/", 1)[-1].rstrip(":").lstrip("-")
+        idle = "I" if "I" in proc["stat"] else "S"
+        seconds = proc["rss"] % 977 if proc["tty"] == "?" else 2
+        return (f"{proc['pid']:>7} {proc['user']:<8}  {'0' if '<' in proc['stat'] else '20':>2} "
+                f"{'-20' if '<' in proc['stat'] else '0':>3} {proc['vsz']:>7} {proc['rss']:>6} "
+                f"{proc['rss'] * 2 // 3:>6} {idle}   0.0 {100 * proc['rss'] / total:5.1f} "
+                f"{seconds // 60:>6}:{seconds % 60:02d}.{proc['pid'] % 100:02d} {name[:15]}\n")
+
     def _history(self, args: list[str], stdin: str) -> Result:
         if "-c" in args:
             self.history.clear()
@@ -1301,16 +824,32 @@ class FakeShell:
         return "".join(f"{i:>5}  {cmd}\n" for i, cmd in enumerate(self.history, 1)), "", 0
 
     def _env(self, args: list[str], stdin: str) -> Result:
-        return "".join(f"{k}={v}\n" for k, v in self.env.items()), "", 0
+        """env [-i] [-u NAME] [NAME=VALUE]... [COMMAND]"""
+        saved, exported = dict(self.env), set(self.exported)
+        rest = list(args)
+        try:
+            while rest and (rest[0].startswith("-") or "=" in rest[0]):
+                arg = rest.pop(0)
+                if arg in {"-i", "-", "--ignore-environment"}:
+                    self.exported.clear()
+                elif arg == "-u" and rest:
+                    self.exported.discard(rest.pop(0))
+                elif not arg.startswith("-"):
+                    name, _, value = arg.partition("=")
+                    self.env[name] = value
+                    self.exported.add(name)
+            if rest:
+                return self.invoke(rest, stdin)
+            return "".join(f"{k}={v}\n" for k, v in self.env.items() if k in self.exported), "", 0
+        finally:
+            self.env, self.exported = saved, exported
 
-    def _export(self, args: list[str], stdin: str) -> Result:
-        if not args or args == ["-p"]:
-            return "".join(f'declare -x {k}="{v}"\n' for k, v in self.env.items()), "", 0
-        for arg in args:
-            if "=" in arg:
-                name, _, value = arg.partition("=")
-                self.env[name] = value
-        return "", "", 0
+    def _printenv(self, args: list[str], stdin: str) -> Result:
+        names = [a for a in args if not a.startswith("-")]
+        if not names:
+            return self._env([], stdin)
+        known = [n for n in names if n in self.exported and n in self.env]
+        return "".join(f"{self.env[n]}\n" for n in known), "", int(len(known) < len(names))
 
     def _where(self, name: str) -> str | None:
         """The path a command would run from, or None when it is not installed."""
@@ -1332,7 +871,15 @@ class FakeShell:
         for name in names:
             path = self._where(name)
             if style == "type":
-                if name in self.functions:
+                if "-t" in args:
+                    kind = ("keyword" if name in _KEYWORDS else "function" if name in
+                            self.functions else "builtin" if name in _BUILTINS else
+                            "file" if path else "")
+                    out.append(f"{kind}\n" if kind else "")
+                    status = status if kind else 1
+                elif name in _KEYWORDS:
+                    out.append(f"{name} is a shell keyword\n")
+                elif name in self.functions:
                     out.append(f"{name} is a function\n")
                 elif name in _BUILTINS:
                     out.append(f"{name} is a shell builtin\n")
@@ -1341,7 +888,8 @@ class FakeShell:
                 else:
                     status = 1
                     out.append(f"-bash: type: {name}: not found\n")
-            elif name in _BUILTINS and style == "command":
+            elif style == "command" and (name in _BUILTINS or name in _KEYWORDS
+                                         or name in self.functions):
                 out.append(f"{name}\n")
             elif path:
                 out.append(f"{path}\n")
@@ -1350,18 +898,27 @@ class FakeShell:
         return "".join(out), "", status
 
     def _test(self, args: list[str], stdin: str) -> Result:
-        if args and args[-1] in {"]", "]]"}:
+        if args and args[-1] == "]":
             args = args[:-1]
+        if len(args) == 3 and re.fullmatch(r"-(?:eq|ne|lt|le|gt|ge)", args[1]):
+            for value in (args[0], args[2]):
+                if not re.fullmatch(r"\s*[-+]?\d+\s*", value):
+                    return "", f"-bash: [: {value}: integer expression expected\n", 2
         return "", "", 0 if self._test_expr(list(args)) else 1
 
     def _test_expr(self, args: list[str]) -> bool:
-        for joiner in ("-o", "||", "-a", "&&"):
-            if joiner in args:
-                i = args.index(joiner)
-                left, right = self._test_expr(args[:i]), self._test_expr(args[i + 1:])
-                return (left or right) if joiner in {"-o", "||"} else (left and right)
-        if args and args[0] == "!":
+        if len(args) == 3 and args[1] in {"=", "==", "!=", "-a", "-o"}:
+            pass  # three arguments: the middle one is the operator, whatever the others are
+        elif args and args[0] == "!":
             return not self._test_expr(args[1:])
+        elif len(args) > 3 and args[0] == "(" and args[-1] == ")" and "(" not in args[1:]:
+            return self._test_expr(args[1:-1])
+        if len(args) > 2:
+            for joiner in ("-o", "-a"):
+                if joiner in args[1:-1]:
+                    i = args.index(joiner, 1)
+                    left, right = self._test_expr(args[:i]), self._test_expr(args[i + 1:])
+                    return (left or right) if joiner == "-o" else (left and right)
         if not args:
             return False
         if len(args) == 1:
@@ -1378,6 +935,11 @@ class FakeShell:
                 and (self.is_root or path.startswith(("/tmp", self.home))),
                 "-x": lambda: self.fs.is_dir(path) or path.startswith(
                     ("/usr/bin", "/usr/sbin", "/bin", "/sbin")) or path in self.fs.modes,
+                "-v": lambda: self._lookup(value) is not None,
+                "-t": lambda: self._tty, "-b": lambda: path.startswith(("/dev/sd", "/dev/nvme")),
+                "-c": lambda: path in {"/dev/null", "/dev/zero", "/dev/random", "/dev/urandom",
+                                       "/dev/tty", "/dev/kmsg"},
+                "-O": lambda: self.fs.exists(path) and self.is_root,
                 "-L": lambda: value in {"/bin", "/sbin", "/lib", "/lib64"},
                 "-h": lambda: value in {"/bin", "/sbin", "/lib", "/lib64"},
             }
@@ -1387,6 +949,15 @@ class FakeShell:
             return a == b
         if op == "!=":
             return a != b
+        if op in {"<", ">"}:
+            return a < b if op == "<" else a > b
+        if op in {"-nt", "-ot", "-ef"}:
+            left, right = self._path(a), self._path(b)
+            if op == "-ef":
+                return left == right
+            if op == "-ot":
+                left, right = right, left
+            return self.fs.exists(left) and not self.fs.exists(right)
         try:
             x, y = int(a), int(b)
         except ValueError:
@@ -1625,79 +1196,135 @@ class FakeShell:
         return "", "", 0
 
     def _sh(self, args: list[str], stdin: str, name: str = "sh") -> Result:
-        if "-c" in args:
-            index = args.index("-c")
-            if index + 1 < len(args):
-                rest = args[index + 2:]
-                out, status = self._subshell(args[index + 1], rest[0] if rest else name,
-                                             rest[1:])
-                return out, "", status
-            return "", "sh: 0: -c requires an argument\n", 2
-        first = next((i for i, a in enumerate(args) if not a.startswith("-")), None)
-        if first is not None:
-            script = args[first]
-            path = self._path(script)
-            if self.fs.is_file(path):
-                content = self.fs.read(path) or ""
-                out, status = (self._subshell(content, script, args[first + 1:])
-                               if content.strip() else ("", 0))
-                return out, "", status
-            return "", f"sh: 0: cannot open {script}: No such file\n", 2
+        dash, label = name == "sh", "sh: 0: " if name == "sh" else "bash: "
+        rest = list(args)
+        command, read_stdin = False, False
+        while rest and rest[0][:1] in {"-", "+"} and len(rest[0]) > 1:
+            flag = rest.pop(0)
+            if flag == "--":
+                break
+            if flag == "--version" and not dash:
+                return ("GNU bash, version 5.1.16(1)-release (x86_64-pc-linux-gnu)\n"
+                        "Copyright (C) 2020 Free Software Foundation, Inc.\n"
+                        "License GPLv3+: GNU GPL version 3 or later "
+                        "<http://gnu.org/licenses/gpl.html>\n\n"
+                        "This is free software; you are free to change and redistribute it.\n"
+                        "There is NO WARRANTY, to the extent permitted by law.\n"), "", 0
+            if not flag.startswith("--"):
+                command = command or "c" in flag
+                read_stdin = read_stdin or "s" in flag
+                if flag[1:].endswith("o") and rest:  # "-o pipefail", "-euo pipefail"
+                    rest.pop(0)
+        if command:
+            if not rest:
+                return "", f"{label}-c: option requires an argument\n" if not dash else \
+                    f"{label}-c requires an argument\n", 2
+            chunks, status = self._subshell(rest[0], rest[1] if rest[1:] else name, rest[2:],
+                                            dash=dash, inline=True)
+            return chunks, "", status
+        if rest and not read_stdin:
+            script = rest[0]
+            content = self.fs.read(self._path(script))
+            if content is None:
+                missing = f"cannot open {script}: No such file\n" if dash else \
+                    f"{script}: No such file or directory\n"
+                return "", label + missing, 2 if dash else 127
+            chunks, status = self._subshell(content, script, rest[1:], dash=dash)
+            return chunks, "", status
         if stdin.strip():
-            out, status = self._subshell(stdin, name, [])
-            return out, "", status
+            chunks, status = self._subshell(stdin, name, rest, dash=dash)
+            return chunks, "", status
         return "", "", 0
 
-    def _set(self, args: list[str], stdin: str) -> Result:
-        if not args:
-            return "".join(f"{k}={shlex.quote(v)}\n" for k, v in sorted(self.env.items())), "", 0
-        i = 0
+    def _xargs(self, args: list[str], stdin: str) -> Result:
+        """xargs [-0] [-r] [-n N] [-I R] [-d C] [-P N] [command [args]]"""
+        rest, size, replace, skip_empty, delimiter = list(args), 0, "", False, None
+        while rest and rest[0].startswith("-") and len(rest[0]) > 1:
+            flag = rest.pop(0)
+            if flag in {"-0", "--null"}:
+                delimiter = "\0"
+            elif flag in {"-r", "--no-run-if-empty"}:
+                skip_empty = True
+            elif flag[:2] in {"-n", "-I", "-d", "-P", "-L", "-s"}:
+                value = flag[2:] or (rest.pop(0) if rest else "")
+                if flag[1] in "nL":
+                    size = int(value) if value.isdigit() else 0
+                elif flag[1] == "I":
+                    replace = value
+                elif flag[1] == "d":
+                    delimiter = unescape(value)[:1]
+            elif flag == "-i":
+                replace = "{}"
+        command = rest or ["echo"]
+        if delimiter is not None:
+            items = [i for i in stdin.split(delimiter) if i]
+        elif replace:
+            items = [line.strip() for line in stdin.splitlines() if line.strip()]
+        else:
+            items = tokenize(stdin)
+        if replace:
+            runs = [[arg.replace(replace, item) for arg in command] for item in items]
+        elif size:
+            runs = [command + items[i:i + size] for i in range(0, len(items), size)]
+        else:
+            runs = [command + items] if items or not skip_empty else []
+        chunks: Chunks = []
+        status = 0
+        for run in runs[:MAX_LOOP]:
+            out, err, code = self.invoke(run, "")
+            if code == 127:
+                return [*chunks, (2, f"xargs: {run[0]}: No such file or directory\n")], "", 127
+            chunks += [(2, err)] if err else []
+            chunks += out if isinstance(out, list) else [(1, out)] if out else []
+            status = 123 if code else status
+        return chunks, "", status
+
+    def _sort(self, args: list[str], stdin: str) -> Result:
+        flags, files, key, separator, i = "", [], "", None, 0
         while i < len(args):
             arg = args[i]
-            if arg == "--":
-                self.positional = args[i + 1:]
-                break
-            if arg in {"-o", "+o"}:
-                i += 2
-                continue
-            if arg[:1] not in {"-", "+"}:
-                self.positional = args[i:]
-                break
+            if option := re.fullmatch(r"-([bdfghiMnRruVsz]*)([ktoTS])(.*)", arg):
+                flags += option[1]  # "-rnk6" is "-r -n -k 6"
+                value = option[3]
+                if not value and i + 1 < len(args):
+                    i += 1
+                    value = args[i]
+                if option[2] == "k":
+                    key = value
+                elif option[2] == "t":
+                    separator = value
+            elif arg.startswith("--"):
+                flags += {"--reverse": "r", "--unique": "u", "--numeric-sort": "n",
+                          "--human-numeric-sort": "h"}.get(arg, "")
+            elif arg.startswith("-") and len(arg) > 1:
+                flags += arg[1:]
+            else:
+                files.append(arg)
             i += 1
-        return "", "", 0
+        for name in files:
+            if name != "-" and self.fs.read(self._path(name)) is None:
+                return "", f"sort: cannot read: {name}: No such file or directory\n", 2
+        lines = self._input([f for f in files if f != "-"], stdin).splitlines()
+        spec = re.match(r"(\d+)(?:\.\d+)?([a-zA-Z]*)(?:,(\d+)(?:\.\d+)?([a-zA-Z]*))?", key)
+        if spec:
+            flags += (spec[2] or "") + (spec[4] or "")
 
-    def _shift(self, args: list[str], stdin: str) -> Result:
-        count = int(args[0]) if args and args[0].isdigit() else 1
-        if count > len(self.positional):
-            return "", "", 1
-        self.positional = self.positional[count:]
-        return "", "", 0
+        def value_of(line: str) -> tuple:
+            text = line
+            if spec:
+                fields = line.split(separator) if separator else line.split()
+                last = int(spec[3]) if spec[3] else len(fields)
+                text = (separator or " ").join(fields[int(spec[1]) - 1:last])
+            if "n" in flags or "h" in flags:
+                number = re.match(r"\s*(-?\d*\.?\d+)([KMGT]?)", text)
+                scale = " KMGT".index(number[2] or " ") if number and "h" in flags else 0
+                return (float(number[1]) * 1024 ** scale if number else 0.0, line)
+            return (text.lower() if "f" in flags else text, line)
 
-    def _return(self, args: list[str], stdin: str) -> Result:
-        if not self._calls:
-            return "", "-bash: return: can only `return' from a function or sourced script\n", 1
-        if args and not args[0].lstrip("-").isdigit():
-            self._returning = 2
-            return "", f"-bash: return: {args[0]}: numeric argument required\n", 2
-        self._returning = int(args[0]) & 255 if args else self.last_status
-        return "", "", self._returning
-
-    def _local(self, args: list[str], stdin: str) -> Result:
-        for arg in args:
-            if not arg.startswith("-"):
-                name, eq, value = arg.partition("=")
-                if eq or name not in self.env:
-                    self.env[name] = value
-        return "", "", 0
-
-    def _unset(self, args: list[str], stdin: str) -> Result:
-        functions = "-f" in args
-        for name in (a for a in args if not a.startswith("-")):
-            if functions or name not in self.env:
-                self.functions.pop(name, None)
-            if not functions:
-                self.env.pop(name, None)
-        return "", "", 0
+        if "u" in flags:
+            lines = list({value_of(line)[0]: line for line in reversed(lines)}.values())
+        lines.sort(key=value_of, reverse="r" in flags)
+        return "".join(line + "\n" for line in lines), "", 0
 
     def _busybox(self, args: list[str], stdin: str) -> Result:
         if not args:
@@ -1719,6 +1346,7 @@ class FakeShell:
     def _grep(self, args: list[str], stdin: str) -> Result:
         # GNU grep takes options anywhere: "grep VGA -c" works like "grep -c VGA"
         flags, rest, patterns, i, only_args = "", [], [], 0, False
+        before, after, limit = 0, 0, None
         while i < len(args):
             arg = args[i]
             if only_args or arg == "-" or not arg.startswith("-"):
@@ -1728,8 +1356,23 @@ class FakeShell:
             elif arg in ("-e", "--regexp") and i + 1 < len(args):
                 patterns.append(args[i + 1])
                 i += 1
+            elif context := re.fullmatch(r"-(?:([a-zA-Z]*)([ABCm]))?(\d*)", arg):
+                flags += context[1] or ""
+                value = context[3]
+                if not value and i + 1 < len(args):
+                    i += 1
+                    value = args[i]
+                number = int(value) if value.isdigit() else 0
+                if context[2] == "m":
+                    limit = number
+                else:
+                    before = number if context[2] != "A" else before
+                    after = number if context[2] != "B" else after
             elif arg.startswith("--"):
                 flags += {"--count": "c", "--ignore-case": "i", "--invert-match": "v",
+                          "--extended-regexp": "E", "--fixed-strings": "F", "--no-messages": "s",
+                          "--files-with-matches": "l", "--line-number": "n", "--recursive": "r",
+                          "--no-filename": "h",
                           "--quiet": "q", "--silent": "q", "--word-regexp": "w",
                           "--only-matching": "o"}.get(arg, "")
             else:
@@ -1739,27 +1382,83 @@ class FakeShell:
             if not rest:
                 return "", "Usage: grep [OPTION]... PATTERNS [FILE]...\n", 2
             patterns, rest = [rest[0]], rest[1:]
-        source = "|".join(f"(?:{p})" for p in patterns)
+        patterns = [p for text in patterns for p in text.split("\n")]
         if "F" in flags:
             source = "|".join(re.escape(p) for p in patterns)
+        else:
+            try:
+                source = "|".join(f"(?:{to_python_regex(p, 'E' in flags or 'P' in flags)})"
+                                  for p in patterns)
+            except SedError:
+                return "", "grep: Unmatched [, [^, [:, [., or [=\n", 2
         if "w" in flags:
             source = rf"\b(?:{source})\b"
-        case = re.I if "i" in flags else 0
+        if "x" in flags:
+            source = rf"^(?:{source})$"
         try:
-            regex = re.compile(source, case)
+            regex = compile_regex(source, re.I if "i" in flags else 0)
         except re.error:
-            regex = re.compile("|".join(re.escape(p) for p in patterns), case)
-        lines = self._input(rest, stdin).splitlines()
-        matched = [ln for ln in lines if bool(regex.search(ln)) != ("v" in flags)]
-        status = 0 if matched else 1
-        if "q" in flags:
-            return "", "", status
-        if "c" in flags:
-            return f"{len(matched)}\n", "", status
-        if "o" in flags and "v" not in flags:
-            return "".join(m.group(0) + "\n" for ln in matched for m in regex.finditer(ln)
-                           if m.group(0)), "", status
-        return "".join(ln + "\n" for ln in matched), "", status
+            return "", "grep: Invalid regular expression\n", 2
+
+        errors, sources = [], []
+        if "r" in flags or "R" in flags:
+            found = []
+            for name in rest or ["."]:
+                root = self._path(name)
+                if self.fs.is_dir(root):
+                    found += [path if name.startswith("/") else posixpath.join(
+                        name, posixpath.relpath(path, root)) for path in sorted(
+                        self.fs.walk(root)) if self.fs.is_file(path)][:MAX_LOOP]
+                else:
+                    found.append(name)
+            rest = found
+        for name in rest or ["-"]:
+            text = stdin if name == "-" else self.fs.read(self._path(name))
+            if text is None:
+                if "s" not in flags:
+                    reason = "Is a directory" if self.fs.is_dir(self._path(name)) else \
+                        "No such file or directory"
+                    errors.append(f"grep: {name}: {reason}\n")
+                continue
+            sources.append((name, text))
+        err = "".join(errors)
+        named = (len(rest) > 1 or "H" in flags or "r" in flags or "R" in flags) \
+            and "h" not in flags
+        out, hit = [], False
+        for name, text in sources:
+            prefix = f"{name if name != '-' else '(standard input)'}:" if named else ""
+            rows = [(n, ln) for n, ln in enumerate(text.splitlines(), 1)
+                    if bool(regex.search(ln)) != ("v" in flags)]
+            if limit is not None:
+                rows = rows[:limit]
+            hit = hit or bool(rows)
+            if "q" in flags:
+                continue
+            if "l" in flags or "L" in flags:
+                if bool(rows) == ("l" in flags):
+                    out.append(f"{name if name != '-' else '(standard input)'}\n")
+            elif "c" in flags:
+                out.append(f"{prefix}{len(rows)}\n")
+            elif "o" in flags:
+                out += [f"{prefix}{f'{n}:' if 'n' in flags else ''}{m.group(0)}\n"
+                        for n, ln in rows if "v" not in flags
+                        for m in regex.finditer(ln) if m.group(0)]
+            elif before or after:
+                lines = text.splitlines()
+                keep = {near: False for n, _ in rows for near in range(
+                    max(1, n - before), min(len(lines), n + after) + 1)}
+                keep.update({n: True for n, _ in rows})
+                previous = 0
+                for n in sorted(keep):
+                    if previous and n > previous + 1:
+                        out.append("--\n")
+                    previous = n
+                    mark = ":" if keep[n] else "-"
+                    out.append(f"{prefix[:-1] + mark if prefix else ''}"
+                               f"{f'{n}{mark}' if 'n' in flags else ''}{lines[n - 1]}\n")
+            else:
+                out += [f"{prefix}{f'{n}:' if 'n' in flags else ''}{ln}\n" for n, ln in rows]
+        return "".join(out), err, 2 if errors and not ("q" in flags and hit) else int(not hit)
 
     def _wc(self, args: list[str], stdin: str) -> Result:
         flags = "".join(a[1:] for a in args if a.startswith("-"))
@@ -2165,7 +1864,3 @@ class FakeShell:
             return "", "ping: usage error: Destination address required\n", 1
         return (f"PING {host} 56(84) bytes of data.\n\n--- {host} ping statistics ---\n"
                 "4 packets transmitted, 0 received, 100% packet loss, time 3062ms\n\n", "", 1)
-
-    def _exit(self, args: list[str], stdin: str) -> Result:
-        self.exited = True
-        return "", "", int(args[0]) & 255 if args and args[0].isdigit() else self.last_status

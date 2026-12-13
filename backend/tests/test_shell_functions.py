@@ -65,5 +65,5 @@ def test_functions():
 def test_runaway_function_and_bad_return():
     shell = FakeShell()
     out, status = shell.run("f() { f; }; f")
-    assert status != 0 and "nesting" in out
+    assert status == 139 and "Segmentation fault" in out  # what endless recursion gives in bash
     assert "can only `return'" in run(shell, "return 1")

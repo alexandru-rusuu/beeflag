@@ -11,9 +11,11 @@ import pytest
 from beeflag import samples
 from beeflag.samples import elf_info, entropy, inspect, miner_iocs, wallet_counts
 
-_B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-WALLET = "4A" + "".join(_B58[(i * 7) % 58] for i in range(93))
-SUBADDRESS = "8B" + "".join(_B58[(i * 11) % 58] for i in range(93))
+#: the Monero project's public donation addresses: valid checksums, nobody's secret
+WALLET = ("44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXft3XjrpDtQGv7SqSsaBYBb98uNbr2VBBEt7"
+          "f2wfn3RVGQBEP3A")
+SUBADDRESS = ("888tNkZrPN6JsEgekjMnABU4TBzc2Dt29EPAvkRxbANsAnjyPbb3iQ1YBRk1UXcdRsiKc9dhwMVgN5S9"
+              "cQUiyoogDavup3H")
 
 CONFIG = (b'{"autosave":true,"donate-level":1,"cpu":{"enabled":true},"pools":[{"url":'
           b'"gulf.moneroocean.stream:10128","user":"' + WALLET.encode()
@@ -75,6 +77,18 @@ def test_command_line_miner_and_stratum():
     assert "stratum+tcp://pool.supportxmr.com:3333" in m["pools"]
     assert {"key": "-u", "value": WALLET} in m["cli"]
     assert {"key": "-p", "value": "bot1"} in m["cli"]
+
+
+def test_wallet_needs_a_valid_checksum():
+    typo = WALLET[:-1] + "B"
+    lookalike = "4AAAAAADYr2o" + "A" * 83  # seen in the string table of a real Go binary
+    assert miner_iocs(f"{typo} {lookalike}".encode())["wallets"] == []
+
+
+def test_go_binary_without_a_section_table():
+    plain = _elf(extra=b"\0nothing special\0")
+    go = _elf(extra=b"\0goroutine \0runtime: out of memory\0")
+    assert not elf_info(plain)["go"] and elf_info(go)["go"]
 
 
 def test_no_false_wallets_in_ordinary_text():
