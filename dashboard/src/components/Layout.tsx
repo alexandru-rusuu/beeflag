@@ -135,6 +135,9 @@ export function Layout({ children }: { children: ReactNode }) {
             >
               Source and install guide on GitHub
             </a>
+            <a href={`${import.meta.env.BASE_URL}field-notes/`} className="font-medium underline hover:text-ink">
+              What real attackers did
+            </a>
           </div>
         ) : simulated && (
           <div className="border-b border-honey/20 bg-honey/5 px-6 py-2 text-xs text-honey-ink">
