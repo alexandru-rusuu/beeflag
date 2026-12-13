@@ -1,11 +1,13 @@
 {
   "name": "beeflag-dashboard",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "build:demo": "tsc --noEmit && vite build --mode demo --base /beeflag/ --outDir dist-demo",
+    "preview:demo": "vite preview --base /beeflag/ --outDir dist-demo --port 4173 --strictPort",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview"
   },

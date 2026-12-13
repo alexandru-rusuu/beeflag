@@ -30,3 +30,6 @@ Thumbs.db
 .idea/
 .vscode/
 *.tsbuildinfo
+
+# The static demo (npm run build:demo + scripts/build_demo.py)
+dashboard/dist-demo/

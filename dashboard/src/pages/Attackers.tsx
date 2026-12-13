@@ -5,7 +5,7 @@ import {
   Card, Empty, ErrorNote, Flag, IpLink, Loading, PageHeader, Pagination, SearchInput, Segmented,
   table, useDebounced,
 } from "../components/ui";
-import { useApi } from "../lib/api";
+import { DEMO, useApi } from "../lib/api";
 import { countryName, formatNumber, formatShortDateTime, timeAgo } from "../lib/format";
 import type { IpRow, Page } from "../lib/types";
 
@@ -41,7 +41,7 @@ export function AttackersPage() {
         subtitle="Every IP address that touched the honeypot, with what it did."
         actions={
           <a
-            href="/api/blocklist.txt?days=30"
+            href={DEMO ? `${import.meta.env.BASE_URL}demo/blocklist.txt` : "/api/blocklist.txt?days=30"}
             className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-2 hover:text-ink"
             title="Plain-text list of IPs seen in the last 30 days, one per line"
           >
