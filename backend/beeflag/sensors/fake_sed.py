@@ -79,6 +79,30 @@ def to_python_regex(pattern: str, extended: bool) -> str:
     return "".join(out)
 
 
+#: a group repeated many times: "(...)*", "(...)+", "(...){2,}"
+_REPEATED = re.compile(r"\((?:\?:)?((?:[^()\\]|\\.)*)\)(?:[*+]|\{(?:\d*,|\d\d))")
+
+
+def _explosive(source: str) -> bool:
+    """"(a+)+" or "(a|a)*": can keep Python's matcher busy for minutes on a short line."""
+    for group in _REPEATED.finditer(source):
+        body = group[1]
+        if re.search(r"(?<!\\)[*+?}]$", body):
+            return True
+        starts = [option[:1] for option in body.split("|")]
+        unique = set(starts)
+        if len(starts) > 1 and (len(unique) < len(starts) or unique & {".", "[", "\\", ""}):
+            return True
+    return False
+
+
+def compile_regex(source: str, flags: int = 0) -> re.Pattern[str]:
+    """Compile an attacker's regex, refusing the ones that could hang the sensor."""
+    if len(source) > 2000 or _explosive(source):
+        raise re.error("pattern too complex")
+    return re.compile(source, flags)
+
+
 def _replacement(text: str) -> list[str | int]:
     parts: list[str | int] = []
     buf: list[str] = []
@@ -195,7 +219,7 @@ class _Parser:
 
     def compile(self, pattern: str, flags: int = 0) -> re.Pattern[str]:
         try:
-            return re.compile(to_python_regex(pattern, self.extended), flags)
+            return compile_regex(to_python_regex(pattern, self.extended), flags)
         except re.error as exc:
             raise self.error("Invalid preceding regular expression") from exc
 

@@ -27,6 +27,7 @@ from ..store import Recorder
 from .fake_fs import DREAM, EVM_USERS, SERVICE_USERS, SOLANA_USERS, STEALTH, FakeFS
 from .fake_sftp import FakeSFTPServer
 from .fake_shell import FakeShell
+from .shell_parse import is_incomplete
 from .uploads import (
     MAX_FS_COPY,
     read_stdin,
@@ -283,6 +284,8 @@ async def handle_process(process: asyncssh.SSHServerProcess) -> None:
                 if script:
                     text = data[:MAX_LINE].decode("utf-8", "replace").rstrip("\n")
                     logged = f"{command} <<'EOF'\n{text}\nEOF"
+        shell.arg0 = "bash"  # sshd runs "bash -c command", without a terminal unless asked
+        shell.has_tty = process.get_terminal_type() is not None
         output, status = shell.run(command)
         _record_command(server, logged, output, "exec")
         await _troll_pause(shell)
@@ -362,8 +365,9 @@ async def _interactive(process: asyncssh.SSHServerProcess, server: HoneypotServe
         motd += f"\n  {settings.ssh_motd_banner}\n"
     process.stdout.write(motd + "\n")
     commands = 0
+    pending = ""  # an unfinished loop, quote or here-document: the prompt becomes "> "
     while not shell.exited and commands < MAX_COMMANDS:
-        process.stdout.write(shell.prompt)
+        process.stdout.write("> " if pending else shell.prompt)
         remaining = MAX_SESSION - (time.monotonic() - started)
         if remaining <= 0:
             break
@@ -373,6 +377,7 @@ async def _interactive(process: asyncssh.SSHServerProcess, server: HoneypotServe
         except (asyncssh.TerminalSizeChanged, asyncssh.BreakReceived,
                 asyncssh.SignalReceived):
             process.stdout.write("\n")
+            pending = ""
             continue
         except (TimeoutError, asyncssh.Error, ConnectionError):
             break
@@ -381,8 +386,11 @@ async def _interactive(process: asyncssh.SSHServerProcess, server: HoneypotServe
         if not line.endswith("\n"):  # last line without a newline: not run, but recorded
             _record_command(server, line[:MAX_LINE], "", "unsent")
             break
-        command = line.rstrip("\r\n")[:MAX_LINE]
+        command = (pending + line.rstrip("\r\n"))[:MAX_LINE]
         if not command.strip():
+            continue
+        pending = f"{command}\n" if len(command) < MAX_LINE and is_incomplete(command) else ""
+        if pending:
             continue
         output, _ = shell.run(command)
         commands += 1
@@ -390,7 +398,7 @@ async def _interactive(process: asyncssh.SSHServerProcess, server: HoneypotServe
         await _troll_pause(shell)
         if output:
             process.stdout.write(output)
-    unsent = _unsent_input(process).strip()
+    unsent = (pending + _unsent_input(process)).strip()
     if unsent:
         _record_command(server, unsent[:MAX_LINE], "", "unsent")
     if commands >= MAX_COMMANDS:
