@@ -19,11 +19,43 @@
 
 ![BeeFlag overview](docs/screenshots/overview.png)
 
+## It gets tested by real honeypot detectors
+
+Some bots check whether they are talking to a honeypot before they attack. One of them
+visited a BeeFlag server three times while I was fixing what it had tested:
+
+| Check | First visit | Third visit |
+|---|---|---|
+| `for d in …; do …; done` | `for: command not found` | correct |
+| `nproc` | `128`, on a small VPS | `4` |
+| file kept between sessions | no | yes |
+| **What the bot did** | **left** | **sent its malware dropper** |
+
+The whole story, with a mining crew, the first captured binary and what bots look for in
+2026, is in **[Field notes](docs/FIELD-NOTES.md)**.
+
+The shell is a real parser and interpreter working on a fake machine, not a list of canned
+answers. The test suite runs the same scripts in BeeFlag and in real `bash` and `dash`, and
+the output has to match. This is BeeFlag answering:
+
+```console
+$ while IFS=: read -r k v; do case $k in Pid|NSpid) echo $k $v;; esac; done < /proc/self/status; echo $$
+Pid 40386
+NSpid 40386
+40386
+$ v=outer; (v=inner; echo $v); echo $v
+inner
+outer
+$ f() { g "$@"; }; g() { echo "$# args, last: ${!#}"; }; f a 'b c'
+2 args, last: b c
+```
+
 ## What it does
 
 - **SSH honeypot.** Looks like a stock Ubuntu OpenSSH server. Records every username,
   password and public key, lets common weak logins "succeed", then answers with a fake
-  shell and records every command. Nothing is ever executed.
+  shell and records every command. Files sent over scp or SFTP are kept by hash and
+  analysed statically: miner wallets, pools, ELF details. Nothing is ever executed.
 - **HTTP honeypot.** Serves bait pages (`/.env`, `/.git/config`, `/wp-login.php`,
   `/phpmyadmin/`, router admin pages, …) and tags the exploit or scanner behind each
   request: Log4Shell, Shellshock, path traversal, PHP RCE, IoT exploits and more.
@@ -34,13 +66,12 @@
 
 ### Why another honeypot?
 
-- Most honeypots are SSH-only or dreadfully boring to read. BeeFlag also runs an HTTP
-  sensor that recognises the exploit behind each request, and puts everything in one
-  dashboard you can actually follow: map, timeline, credentials, command replay.
+- SSH and HTTP in one place: the exploit behind each web request is recognised, and
+  everything lands in one dashboard with a map, a timeline, credentials and command replay.
 - `docker compose up` plus `beeflag simulate --days 14` gives you two weeks of realistic
   demo traffic in one command, so you can look at the dashboard before exposing anything
   to the internet.
-- Low-interaction by design: no command is executed, no collected URL is fetched, the
+- Safe to leave running: no command is executed, no collected URL is fetched, and the
   sensor container can run with no outbound network at all.
 
 | | |
@@ -124,7 +155,7 @@ The data model, the API and the safety design are in
 ```
 backend/    Python package: sensors, storage, classification, GeoIP, API, simulator, tests
 dashboard/  React app (served by the API once built)
-docs/       plan, architecture, deployment guide, screenshots
+docs/       field notes, plan, architecture, deployment guide, screenshots
 ```
 
 ## Safety
@@ -144,9 +175,9 @@ IP geolocation by [DB-IP](https://db-ip.com), licensed under
 
 ## If this is useful to you
 
-Give the repo a star — it is the only signal that decides whether BeeFlag keeps getting
-worked on. Issues and PRs with new bait paths, exploit signatures or translations are
-welcome; the roadmap is in [docs/PLAN.md](docs/PLAN.md).
+Give the repo a star, so other people find it. Issues and PRs with new bait paths, exploit
+signatures or translations are welcome. The most useful report is a command that BeeFlag
+answers differently from a real Ubuntu server. The roadmap is in [docs/PLAN.md](docs/PLAN.md).
 
 ## License
 
