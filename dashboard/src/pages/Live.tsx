@@ -14,7 +14,7 @@ type Protocol = "all" | "ssh" | "http";
 const TYPE_FILTERS: { types: string[]; label: string }[] = [
   { types: ["ssh.auth"], label: "Logins" },
   { types: ["ssh.command"], label: "Commands" },
-  { types: ["ssh.download"], label: "Downloads" },
+  { types: ["ssh.download", "ssh.upload"], label: "Files" },
   { types: ["http.request"], label: "HTTP" },
   { types: ["ssh.connect", "ssh.disconnect", "ssh.client_version"], label: "Connections" },
   { types: ["ssh.tunnel"], label: "Tunnels" },

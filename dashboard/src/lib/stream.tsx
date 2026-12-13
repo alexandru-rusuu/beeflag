@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { DEMO } from "./api";
 import type { EventRow } from "./types";
 
 export type StreamStatus = "connecting" | "live" | "offline";
@@ -20,7 +21,6 @@ export function StreamProvider({ children }: { children: ReactNode }) {
   const buffer = useRef<EventRow[]>([]);
 
   useEffect(() => {
-    const source = new EventSource("/api/events/stream");
     let timer: number | undefined;
 
     const flush = () => {
@@ -35,12 +35,26 @@ export function StreamProvider({ children }: { children: ReactNode }) {
       });
     };
 
-    source.onopen = () => setState((s) => ({ ...s, status: "live" }));
-    source.onerror = () => setState((s) => ({ ...s, status: "offline" }));
-    source.onmessage = (message) => {
-      buffer.current.push(JSON.parse(message.data) as EventRow);
+    const onOpen = () => setState((s) => ({ ...s, status: "live" }));
+    const onEvent = (event: EventRow) => {
+      buffer.current.push(event);
       if (timer === undefined) timer = window.setTimeout(flush, 300);
     };
+
+    let close = () => {};
+    if (DEMO) {
+      let stopped = false;
+      close = () => { stopped = true; };
+      void import("./demo").then(({ demoStream }) => {
+        if (!stopped) close = demoStream(onOpen, onEvent);
+      });
+    } else {
+      const source = new EventSource("/api/events/stream");
+      source.onopen = onOpen;
+      source.onerror = () => setState((s) => ({ ...s, status: "offline" }));
+      source.onmessage = (message) => onEvent(JSON.parse(message.data) as EventRow);
+      close = () => source.close();
+    }
 
     // keep the "per minute" rate honest when nothing arrives
     const tick = window.setInterval(() => {
@@ -52,7 +66,7 @@ export function StreamProvider({ children }: { children: ReactNode }) {
     }, 5000);
 
     return () => {
-      source.close();
+      close();
       window.clearTimeout(timer);
       window.clearInterval(tick);
     };

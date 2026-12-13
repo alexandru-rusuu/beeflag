@@ -27,7 +27,7 @@ createRoot(document.getElementById("root")!).render(
     <QueryClientProvider client={queryClient}>
       <RangeProvider>
         <StreamProvider>
-          <BrowserRouter>
+          <BrowserRouter basename={import.meta.env.BASE_URL}>
             <Layout>
               <Routes>
                 <Route path="/" element={<OverviewPage />} />

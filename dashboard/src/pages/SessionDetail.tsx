@@ -19,7 +19,7 @@ export function SessionDetailPage() {
   if (error) return <ErrorNote error={error} />;
   if (!s) return <Loading />;
 
-  const other = s.events.filter((e) => e.type === "ssh.tunnel" || e.type === "ssh.download");
+  const other = s.events.filter((e) => e.type === "ssh.tunnel" || e.type === "ssh.download" || e.type === "ssh.upload");
   const duration = s.ended_at ? s.ended_at - s.started_at : null;
 
   return (

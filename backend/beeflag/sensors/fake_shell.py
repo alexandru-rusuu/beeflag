@@ -1147,15 +1147,23 @@ class FakeShell(Interpreter):
                 self.pending_delay += min(12.0, 2.0 + seconds / 60)
             if quiet:
                 continue
-            host = url.split("://", 1)[-1].split("/", 1)[0]
+            scheme, _, rest = url.partition("://")
+            host, _, port = rest.split("/", 1)[0].rpartition("@")[2].partition(":")
+            port = port or {"https": "443", "ftp": "21"}.get(scheme, "80")
             start = time.time()
             stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(start))
             done = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(start + seconds))
             rate = f"{speed:.2f} KB/s" if speed < 1024 else f"{speed / 1024:.2f} MB/s"
-            ip = ".".join(str(b) for b in hashlib.md5(host.encode()).digest()[:4])
+            if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", host):
+                where = f"Connecting to {host}:{port}... connected.\n"
+            else:  # a made-up address: the sensor never looks the name up
+                first, *others = hashlib.md5(host.encode()).digest()[:4]
+                first = (45, 51, 91, 104, 139, 144, 159, 185)[first % 8]
+                ip = ".".join(map(str, (first, *others)))
+                where = (f"Resolving {host} ({host})... {ip}\n"
+                         f"Connecting to {host} ({host})|{ip}|:{port}... connected.\n")
             err.append(
-                f"--{stamp}--  {url}\nResolving {host} ({host})... {ip}\n"
-                f"Connecting to {host} ({host})|{ip}|:80... connected.\n"
+                f"--{stamp}--  {url}\n{where}"
                 "HTTP request sent, awaiting response... 200 OK\n"
                 f"Length: {size} ({size / 1024:.1f}K) [application/octet-stream]\n"
                 f"Saving to: ‘{name}’\n\n{name:<20}100%[===================>]  "

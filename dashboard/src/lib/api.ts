@@ -1,5 +1,8 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 
+/** True only in the static demo build (vite --mode demo). */
+export const DEMO = import.meta.env.MODE === "demo";
+
 export type Params = Record<string, string | number | boolean | string[] | null | undefined>;
 
 export async function getJSON<T>(path: string, params: Params = {}): Promise<T> {
@@ -9,6 +12,7 @@ export async function getJSON<T>(path: string, params: Params = {}): Promise<T> 
     if (Array.isArray(value)) value.forEach((v) => url.searchParams.append(key, v));
     else url.searchParams.set(key, String(value));
   }
+  if (DEMO) return (await import("./demo")).demoJSON(url) as Promise<T>;
   const response = await fetch(url);
   if (!response.ok) {
     throw new Error(`${response.status} ${response.statusText}`);

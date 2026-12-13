@@ -9,6 +9,7 @@
 backend/tests
 dashboard/node_modules
 dashboard/dist
+dashboard/dist-demo
 data
 docs
 *.db

@@ -1,0 +1,27 @@
+name: Answers differently from a real server
+description: A command or a web request that gives BeeFlag away
+labels: [fingerprint]
+body:
+  - type: textarea
+    id: input
+    attributes:
+      label: What you ran
+      description: The command (or HTTP request), exactly as typed.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: beeflag
+    attributes:
+      label: What BeeFlag answered
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: real
+    attributes:
+      label: What a real server answers
+      description: Say which system, for example Ubuntu 22.04.
+      render: text
+    validations:
+      required: true
