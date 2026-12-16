@@ -13,7 +13,6 @@
   <a href="https://github.com/alexandru-rusuu/beeflag/actions/workflows/ci.yml"><img src="https://github.com/alexandru-rusuu/beeflag/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/python-3.11%2B-3776ab" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/license-MIT-f5b301" alt="MIT license">
-  <a href="https://github.com/alexandru-rusuu/beeflag/stargazers"><img src="https://img.shields.io/github/stars/alexandru-rusuu/beeflag?style=flat&color=f5b301" alt="Stars"></a>
   <img src="https://img.shields.io/github/last-commit/alexandru-rusuu/beeflag?color=f5b301" alt="Last commit">
 </p>
 
@@ -26,7 +25,7 @@
 
 [![BeeFlag overview](docs/screenshots/overview.png)](https://alexandrusu.me/beeflag/)
 
-## It gets tested by real honeypot detectors
+## Tested by a bot that hunts honeypots
 
 Some bots check whether they are talking to a honeypot before they attack. One of them
 visited a BeeFlag server three times while I was fixing what it had tested:
@@ -71,15 +70,32 @@ $ f() { g "$@"; }; g() { echo "$# args, last: ${!#}"; }; f a 'b c'
 - **Threat data.** Location and network for every IP (DB-IP Lite, no account needed),
   malware URLs pulled out of commands, and a plain-text IP blocklist.
 
-### Why another honeypot?
+### How it compares
 
-- SSH and HTTP in one place: the exploit behind each web request is recognised, and
-  everything lands in one dashboard with a map, a timeline, credentials and command replay.
-- `docker compose up` plus `beeflag simulate --days 14` gives you two weeks of realistic
-  demo traffic in one command, so you can look at the dashboard before exposing anything
-  to the internet.
-- Safe to leave running: no command is executed, no collected URL is fetched, and the
-  sensor container can run with no outbound network at all.
+[Cowrie](https://github.com/cowrie/cowrie) and [T-Pot](https://github.com/telekom-security/tpotce)
+are older and much bigger projects. BeeFlag does less, in a smaller package:
+
+| | BeeFlag | Cowrie | T-Pot |
+|---|---|---|---|
+| Protocols | SSH, HTTP | SSH, Telnet | 20+ honeypots, Cowrie included |
+| Shell | emulated, a shell interpreter on a fake machine | emulated, a proxy to a real system, or an LLM (experimental) | depends on the honeypot |
+| Dashboard | built in | send the logs to ELK, Splunk or another tool | Kibana, built in |
+| Files from `wget` / `curl` | never fetched, only the URL is kept | downloaded for inspection | depends on the honeypot |
+| Memory | about 200 MB for both containers, on a 1 GB VM | one Python process | 8 to 16 GB RAM, 128 GB disk |
+
+Pick Cowrie if you need Telnet, a proxy to a real machine or logs sent to your SIEM.
+Pick T-Pot if you want many protocols and have the hardware for it. Pick BeeFlag if you
+want SSH and HTTP with a dashboard on a free 1 GB cloud server. To see the dashboard
+before exposing anything, `beeflag simulate --days 14` fills it with two weeks of demo traffic.
+
+### What it does not do (yet)
+
+- No Telnet or other protocols; Telnet is on the [roadmap](docs/PLAN.md).
+- One server per install: SQLite, no central collector for many sensors.
+- No export to a SIEM. The API is JSON and there is a plain-text IP blocklist.
+- A careful attacker can still tell it apart from a real server. Every difference you find
+  is a bug: please [report it](https://github.com/alexandru-rusuu/beeflag/issues/new/choose).
+- It is young: first release in December 2026.
 
 | | |
 |---|---|
@@ -155,7 +171,7 @@ attacker ─► SSH :22 / HTTP :80 ─► sensors ─► SQLite (WAL) ◄─ Geo
                                   FastAPI (REST + live stream) ─► dashboard
 ```
 
-Python 3.12 (asyncssh, aiohttp, FastAPI), SQLite, React + TypeScript + Tailwind CSS, d3.
+Python (3.12 in Docker; asyncssh, aiohttp, FastAPI), SQLite, React + TypeScript + Tailwind CSS, d3.
 The data model, the API and the safety design are in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); the roadmap is in [docs/PLAN.md](docs/PLAN.md).
 
