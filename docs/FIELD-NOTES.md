@@ -67,8 +67,19 @@ working shell gets right.
 BeeFlag answered `case: command not found`. A list of canned answers cannot pass this, so the
 shell now has a real parser and interpreter, still without executing anything on the host.
 The test suite runs the same scripts in BeeFlag and in real `bash` and `dash` and compares
-the output. Replaying the captured checks now gives the right answers; whether the bot agrees
-is for its next visit to tell.
+the output. Replaying the captured checks gave the right answers, so it went live on
+13 December.
+
+The bot came back the next day and kept coming, 418 times in three days. Each time it
+stopped earlier than before. Its first stage looks for eight ordinary tools (`uname`, `cat`,
+`sort`, `wc`…) through a helper that runs `"$@" </dev/null >/dev/null` with no other
+arguments. In a real shell an empty `"$@"` disappears. The new interpreter turned it into one
+empty argument, so `cat` became `cat ''`, failed, and the bot printed `utility-failed` and
+left. The old, cruder shell had passed this stage.
+
+The fix is in the parser. The bot's script and the corner cases of `"$@"` are now in the tests
+that compare BeeFlag with `bash` and `dash`. Same lesson as above: one wrong answer is enough,
+and the attackers' own scripts are the best regression tests there are.
 
 ## 3. A mining crew, probably Diicot
 

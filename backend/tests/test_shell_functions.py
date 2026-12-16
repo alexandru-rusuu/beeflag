@@ -67,3 +67,24 @@ def test_runaway_function_and_bad_return():
     out, status = shell.run("f() { f; }; f")
     assert status == 139 and "Segmentation fault" in out  # what endless recursion gives in bash
     assert "can only `return'" in run(shell, "return 1")
+
+
+def test_utility_probe_finds_every_tool():
+    # a honeypot checker seen live from 2026-12-09: it runs each tool through "$@" with no
+    # extra arguments, so an empty "$@" that became one empty argument made cat and sort fail
+    probe = (
+        "_filter_find_utility() { _filter_name=$1; shift; "
+        'if _filter_try "$_filter_name" "$@"; then return 0; fi; '
+        '_filter_resolved=$(which "$_filter_name" 2>/dev/null) || _filter_resolved=; '
+        'case "$_filter_resolved" in /*) if _filter_try "$_filter_resolved" "$@"; '
+        "then return 0; fi ;; esac; "
+        "for _filter_dir in /usr/local/bin /usr/local/sbin /usr/bin /usr/sbin /bin /sbin; do "
+        "_filter_path=$_filter_dir/$_filter_name; "
+        'if [ "$_filter_path" = "$_filter_resolved" ]; then continue; fi; '
+        'if _filter_try "$_filter_path" "$@"; then return 0; fi; done; return 1; }; '
+        '_filter_try() { "$@" </dev/null >/dev/null 2>&1; }; '
+        "for _filter_utility in uname true cat sort head tail wc date; do "
+        'if ! _filter_find_utility "$_filter_utility"; then '
+        "printf '%s\\n' utility-failed; exit 1; fi; done; printf '%s\\n' utilities-ok"
+    )
+    assert run(FakeShell(), f"( {probe} )") == "utilities-ok\n"

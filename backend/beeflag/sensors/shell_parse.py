@@ -715,8 +715,7 @@ class Parser:
             self.i = end + 1
         elif c == '"':
             self.i += 1
-            parts.append(Lit("", True))
-            self._quoted(parts, '"')
+            self._double_quoted(parts)
         elif c == "\\":
             if self.i + 1 < self.n and s[self.i + 1] != "\n":
                 parts.append(Lit(s[self.i + 1], True))
@@ -734,6 +733,14 @@ class Parser:
             while self.i < self.n and s[self.i] not in _META and s[self.i] not in "'\"\\$`":
                 self.i += 1
             parts.append(Lit(s[start:self.i]))
+
+    def _double_quoted(self, parts: list) -> None:
+        """A "..." string. Only an empty one needs a marker to stay an (empty) argument:
+        anything inside makes its own, and "$@" with no parameters must vanish."""
+        start = len(parts)
+        self._quoted(parts, '"')
+        if len(parts) == start:
+            parts.append(Lit("", True))
 
     def _quoted(self, parts: list, stop: str) -> None:
         """Double-quoted text up to ``stop`` ('' reads to the end: a here-document)."""
@@ -828,8 +835,7 @@ class Parser:
             parts.append(Lit(self._ansi_string(), True))
         elif following == '"' and not quoted:
             self.i += 2
-            parts.append(Lit("", True))
-            self._quoted(parts, '"')
+            self._double_quoted(parts)
         elif match := _NAME.match(s, self.i + 1):
             self.i = match.end()
             parts.append(Var(match.group(0), quoted))

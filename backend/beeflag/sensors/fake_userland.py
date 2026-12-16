@@ -16,6 +16,8 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from .fake_fs import shown
+
 if TYPE_CHECKING:
     from .fake_shell import FakeShell
 
@@ -162,10 +164,10 @@ def _read(sh: FakeShell, name: str, stdin: str, prog: str) -> tuple[str | None, 
         return stdin, ""
     path = sh._path(name)
     if sh.fs.is_dir(path):
-        return None, f"{prog}: {name}: Is a directory\n"
+        return None, f"{prog}: {shown(name)}: Is a directory\n"
     content = sh.fs.read(path)
     if content is None:
-        return None, f"{prog}: {name}: No such file or directory\n"
+        return None, f"{prog}: {shown(name)}: No such file or directory\n"
     return content, ""
 
 

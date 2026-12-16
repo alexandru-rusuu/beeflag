@@ -315,3 +315,13 @@ echo "$x"; done
 ----
 # not operators in arguments
 echo if then done fi { } ! case in [[ ]] a=b; echo "&&" '||' \;
+----
+# "$@" with no parameters is no argument at all, "" next to it is one
+f() { printf '%s' "$#:"; for a; do printf '<%s>' "$a"; done; echo; }
+f "$@"; f "$@"""; f """$@"; f "x$@"; f "$@" ""; f ${1+"$@"}; f "${@}"; f "$*"; f $@
+g() { n=$1; shift; f "$n" "$@"; }; g only; set -- a; f "$@"""; f "$@"
+----
+# dash "$@" with no parameters
+f() { printf '%s' "$#:"; for a; do printf '<%s>' "$a"; done; echo; }
+f "$@"; f "$@"""; f "x$@"; f "$@" ""; f ${1+"$@"}; f "${@}"; f "$*"; f $@
+g() { n=$1; shift; f "$n" "$@"; }; g only

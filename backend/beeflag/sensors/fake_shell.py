@@ -20,7 +20,17 @@ from collections.abc import Callable
 
 from ..honeytokens import Honeytokens
 from .fake_awk import run_awk
-from .fake_fs import ARCH, DREAM, KERNEL_RELEASE, KERNEL_VERSION, STEALTH, FakeFS, Machine
+from .fake_fs import (
+    ARCH,
+    DREAM,
+    KERNEL_RELEASE,
+    KERNEL_VERSION,
+    STEALTH,
+    FakeFS,
+    Machine,
+    quoted,
+    shown,
+)
 from .fake_sed import SedError, compile_regex, run_sed, to_python_regex
 from .fake_userland import generic, userland
 from .shell_eval import (
@@ -586,6 +596,8 @@ class FakeShell(Interpreter):
         return f"uid={uid}({u}) gid={uid}({u}) groups={uid}({u}),27(sudo)\n", "", 0
 
     def _cd(self, args: list[str], stdin: str) -> Result:
+        if args and args[0] == "":  # bash: cd "" stays where it is
+            return "", "", 0
         target = self._path(args[0]) if args and args[0] != "-" else self.home
         if self.fs.is_dir(target):
             self.cwd = target
@@ -655,10 +667,10 @@ class FakeShell(Interpreter):
             if content is not None:
                 out.append(content)
             elif self.fs.is_dir(path):
-                err.append(f"cat: {raw}: Is a directory\n")
+                err.append(f"cat: {shown(raw)}: Is a directory\n")
                 status = 1
             else:
-                err.append(f"cat: {raw}: No such file or directory\n")
+                err.append(f"cat: {shown(raw)}: No such file or directory\n")
                 status = 1
         return "".join(out), "".join(err), status
 
@@ -1351,6 +1363,51 @@ class FakeShell(Interpreter):
             return stdin
         return "".join(self.fs.read(self._path(f)) or "" for f in files)
 
+    def _read_input(self, name: str, stdin: str) -> tuple[str | None, str]:
+        """A file's text, or None and why not: "missing" or "dir"."""
+        if name == "-":
+            return stdin, ""
+        path = self._path(name)
+        if self.fs.is_dir(path):
+            return None, "dir"
+        text = self.fs.read(path)
+        return (text, "") if text is not None else (None, "missing")
+
+    def _gather(self, prog: str, files: list[str], stdin: str) -> Result:
+        """All files one after the other, with GNU's "prog: name: reason" for the rest."""
+        if not files:
+            return stdin, "", 0
+        out, err = [], []
+        for name in files:
+            text, problem = self._read_input(name, stdin)
+            if text is None:
+                reason = "Is a directory" if problem == "dir" else "No such file or directory"
+                err.append(f"{prog}: {shown(name)}: {reason}\n")
+            else:
+                out.append(text)
+        return "".join(out), "".join(err), 1 if err else 0
+
+    def _per_file(self, prog: str, files: list[str], stdin: str,
+                  take: Callable[[str], str]) -> Result:
+        """head and tail: a "==> name <==" header per file when there are several."""
+        if not files:
+            return take(stdin), "", 0
+        out, err = [], []
+        for name in files:
+            text, problem = self._read_input(name, stdin)
+            if problem == "missing":
+                err.append(f"{prog}: cannot open {quoted(name)} for reading: "
+                           "No such file or directory\n")
+                continue
+            if len(files) > 1:
+                shown_name = "standard input" if name == "-" else name
+                out.append(("\n" if out else "") + f"==> {shown_name} <==\n")
+            if text is None:
+                err.append(f"{prog}: error reading {quoted(name)}: Is a directory\n")
+                continue
+            out.append(take(text))
+        return "".join(out), "".join(err), 1 if err else 0
+
     def _grep(self, args: list[str], stdin: str) -> Result:
         # GNU grep takes options anywhere: "grep VGA -c" works like "grep -c VGA"
         flags, rest, patterns, i, only_args = "", [], [], 0, False
@@ -1469,13 +1526,38 @@ class FakeShell(Interpreter):
         return "".join(out), err, 2 if errors and not ("q" in flags and hit) else int(not hit)
 
     def _wc(self, args: list[str], stdin: str) -> Result:
-        flags = "".join(a[1:] for a in args if a.startswith("-"))
-        text = self._input([a for a in args if not a.startswith("-")], stdin)
-        counts = {"l": text.count("\n"), "w": len(text.split()), "c": len(_raw(text))}
-        chosen = [c for c in "lwc" if c in flags] or ["l", "w", "c"]
-        if len(chosen) == 1:
-            return f"{counts[chosen[0]]}\n", "", 0
-        return " ".join(f"{counts[c]:>7}" for c in chosen) + "\n", "", 0
+        long = {"--lines": "l", "--words": "w", "--chars": "m", "--bytes": "c"}
+        flags = "".join(long.get(a, "") if a.startswith("--") else a[1:]
+                        for a in args if a.startswith("-") and a != "-")
+        files = [a for a in args if not a.startswith("-") or a == "-"]
+        chosen = [c for c in "lwmc" if c in flags] or ["l", "w", "c"]
+
+        def counts(text: str) -> dict[str, int]:
+            return {"l": text.count("\n"), "w": len(text.split()), "m": len(text),
+                    "c": len(_raw(text))}
+
+        rows: list[tuple[dict[str, int], str]] = []
+        err, regular, width = [], 0, 1
+        for name in files or ["-"]:
+            text, problem = self._read_input(name, stdin)
+            if problem == "missing":
+                err.append(f"wc: {shown(name)}: No such file or directory\n")
+                continue
+            if text is None:
+                err.append(f"wc: {shown(name)}: Is a directory\n")
+                text = ""
+            if name == "-" or problem:  # GNU pads to 7 when an input is not a regular file
+                width = 7
+            elif not self._path(name).startswith(("/proc/", "/sys/")):
+                regular += len(_raw(text))
+            rows.append((counts(text), "" if not files else name))
+        if len(files) > 1:
+            rows.append(({c: sum(r[0][c] for r in rows) for c in chosen}, "total"))
+        # one number for one input: no padding at all
+        width = 1 if len(rows) == len(chosen) == 1 else max(width, len(str(regular)))
+        out = "".join(" ".join(f"{values[c]:>{width}}" for c in chosen)
+                      + (f" {name}" if name else "") + "\n" for values, name in rows)
+        return out, "".join(err), 1 if err else 0
 
     @staticmethod
     def _count_arg(args: list[str], default: int = 10) -> tuple[int, list[str]]:
@@ -1515,20 +1597,27 @@ class FakeShell(Interpreter):
         if raw is not None:
             files = [a for a in args if not a.startswith("-")]
             n = int(re.sub(r"\D", "", raw) or 0)
-            data = self._input(files, stdin).encode("utf-8", "surrogateescape")
-            return data[:n].decode("utf-8", "replace"), "", 0
-        count, files = self._count_arg(args)
-        lines = self._input(files, stdin).splitlines(keepends=True)
-        return "".join(lines[:count]), "", 0
+
+            def take(text: str) -> str:
+                return text.encode("utf-8", "surrogateescape")[:n].decode("utf-8", "replace")
+        else:
+            count, files = self._count_arg(args)
+
+            def take(text: str) -> str:
+                return "".join(text.splitlines(keepends=True)[:count])
+        return self._per_file("head", files, stdin, take)
 
     def _tail(self, args: list[str], stdin: str) -> Result:
         raw, args = self._bytes_arg(args)
         if raw is not None:
             files = [a for a in args if not a.startswith("-")]
             n = int(re.sub(r"\D", "", raw) or 0)
-            data = self._input(files, stdin).encode("utf-8", "surrogateescape")
-            chunk = data[max(n - 1, 0):] if raw.startswith("+") else (data[-n:] if n else b"")
-            return chunk.decode("utf-8", "replace"), "", 0
+
+            def chunk(text: str) -> str:
+                data = text.encode("utf-8", "surrogateescape")
+                part = data[max(n - 1, 0):] if raw.startswith("+") else (data[-n:] if n else b"")
+                return part.decode("utf-8", "replace")
+            return self._per_file("tail", files, stdin, chunk)
         from_line, rest, i = None, [], 0
         while i < len(args):  # pull out "-n +N", "-n+N" and "+N"
             arg = args[i]
@@ -1540,10 +1629,13 @@ class FakeShell(Interpreter):
                 rest.append(arg)
             i += 1
         count, files = self._count_arg(rest)
-        lines = self._input(files, stdin).splitlines(keepends=True)
-        if from_line is not None:  # tail -n +N: from line N on
-            return "".join(lines[max(int(from_line[1:]) - 1, 0):]), "", 0
-        return "".join(lines[-count:] if count else []), "", 0
+
+        def take(text: str) -> str:
+            lines = text.splitlines(keepends=True)
+            if from_line is not None:  # tail -n +N: from line N on
+                return "".join(lines[max(int(from_line[1:]) - 1, 0):])
+            return "".join(lines[-count:] if count else [])
+        return self._per_file("tail", files, stdin, take)
 
     def _awk(self, args: list[str], stdin: str) -> Result:
         sep, program, files, assigns = None, None, [], {}
@@ -1713,7 +1805,8 @@ class FakeShell(Interpreter):
             return sorted(n for n in chosen if 0 < n <= size)
 
         out = []
-        for line in self._input(files, stdin).splitlines():
+        text, err, status = self._gather("cut", files, stdin)
+        for line in text.splitlines():
             if chars is not None:
                 out.append("".join(line[n - 1] for n in picks(chars, len(line))) + "\n")
                 continue
@@ -1724,7 +1817,7 @@ class FakeShell(Interpreter):
                 continue
             cols = line.split(sep)
             out.append(sep.join(cols[n - 1] for n in picks(fields, len(cols))) + "\n")
-        return "".join(out), "", 0
+        return "".join(out), err, status
 
     def _uniq(self, args: list[str], stdin: str) -> Result:
         out, previous = [], None
