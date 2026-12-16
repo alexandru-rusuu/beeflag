@@ -18,13 +18,13 @@
 </p>
 
 <p align="center">
-  <b><a href="https://alexandru-rusuu.github.io/beeflag/">Open the live demo</a></b>
+  <b><a href="https://alexandrusu.me/beeflag/">Open the live demo</a></b>
   (generated attacks, nothing to install) ·
   <a href="docs/FIELD-NOTES.md">What real attackers did</a> ·
   <a href="#quick-start">Quick start</a>
 </p>
 
-[![BeeFlag overview](docs/screenshots/overview.png)](https://alexandru-rusuu.github.io/beeflag/)
+[![BeeFlag overview](docs/screenshots/overview.png)](https://alexandrusu.me/beeflag/)
 
 ## It gets tested by real honeypot detectors
 

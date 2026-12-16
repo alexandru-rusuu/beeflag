@@ -20,6 +20,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the sitemap uses the date each document last changed
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -30,12 +32,11 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: dashboard/package-lock.json
-      - run: pip install -e "backend[api,dev]"
+      - run: pip install -e "backend[api,dev]" "markdown-it-py>=3,<5"
       - run: npm ci && npm run build:demo
         working-directory: dashboard
       - run: python scripts/build_demo.py dashboard/dist-demo/demo
-      # GitHub Pages serves 404.html for unknown paths, which lets deep links reach the app
-      - run: cp dashboard/dist-demo/index.html dashboard/dist-demo/404.html
+      - run: python scripts/build_pages.py dashboard/dist-demo
       - uses: actions/upload-pages-artifact@v3
         if: github.event_name != 'pull_request'
         with:
