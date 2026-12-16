@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import posixpath
 import random
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -680,6 +681,23 @@ def syslog(hostname: str, now: float | None = None) -> str:
 # -- the per-session view -------------------------------------------------------------------
 
 
+_PLAIN_NAME = re.compile(r"[A-Za-z0-9%+,./:=@_^~-]+")
+
+
+def shown(name: str) -> str:
+    """A file name as GNU tools print it in errors: quoted when empty or unusual."""
+    if _PLAIN_NAME.fullmatch(name):
+        return name
+    if "'" not in name:
+        return f"'{name}'"
+    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def quoted(name: str) -> str:
+    """A file name in messages that always quote it ("cannot open 'x' for reading")."""
+    return f'"{name}"' if "'" in name else f"'{name}'"
+
+
 class FakeFS:
     """One attacker's view of the disk: the shared system layer plus their own changes."""
 
@@ -711,6 +729,8 @@ class FakeFS:
 
     @staticmethod
     def resolve(cwd: str, path: str, home: str) -> str:
+        if not path:  # "" names no file at all, not the current directory
+            return ""
         if path == "~" or path.startswith("~/"):
             path = home + path[1:]
         path = posixpath.normpath(posixpath.join(cwd, path)).replace("//", "/")
