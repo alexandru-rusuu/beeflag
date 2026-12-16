@@ -77,8 +77,28 @@ jobs:
           for i in $(seq 1 30); do curl -fs http://127.0.0.1:8000/api/health && break; sleep 1; done
           curl -fs http://127.0.0.1:8000/ | grep -q BeeFlag
           curl -fs http://127.0.0.1:8000/api/overview | grep -q '"current"'
+      - name: Quick start, step by step as in the README
+        run: |
+          docker rm -f beeflag-sensor beeflag-api
+          # the compose file pulls this tag; here it is the image built above
+          docker tag beeflag:ci ghcr.io/alexandru-rusuu/beeflag:latest
+          mkdir -p /tmp/quickstart && cp docker-compose.yml /tmp/quickstart/ && cd /tmp/quickstart
+          BEEFLAG_GEOIP_AUTO_UPDATE=0 docker compose up -d --pull never
+          for i in $(seq 1 60); do curl -fs http://127.0.0.1:8000/api/health && break; sleep 1; done
+          docker compose exec -T api beeflag simulate --days 14
+          curl -fs http://127.0.0.1:8000/api/sessions | grep -q '"src_ip"'
+          sudo apt-get install -y -qq sshpass > /dev/null
+          sshpass -p 123456 ssh -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            root@127.0.0.1 'echo quickstart-$((6*7))' | tee out.txt
+          grep -qx quickstart-42 out.txt
+          for i in $(seq 1 10); do
+            curl -fs 'http://127.0.0.1:8000/api/events?q=quickstart' | grep -q 'quickstart-' && exit 0
+            sleep 1
+          done
+          exit 1
       - name: Container logs
         if: always()
         run: |
           docker logs beeflag-sensor || true
           docker logs beeflag-api || true
+          (cd /tmp/quickstart 2>/dev/null && docker compose logs) || true
